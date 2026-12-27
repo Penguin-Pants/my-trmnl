@@ -23,6 +23,7 @@ DB_PATH = os.environ.get("DB_PATH", "/data/trmnl.db")
 PAGE = Path(__file__).with_name("page.html").read_bytes()
 DEFAULTS = {"message": "Write a message on the web page.", "size": "medium", "minutes": "60",
             "quiet": "0", "quiet_from": "23:00", "quiet_to": "06:00",  # no updates between these times
+            "portrait": "0",
             "battery": "", "seen": "",
             # the old page kept its screens in these; now only migrate() reads them
             "text_on": "1", "text_pos": "1", "picture_on": "1", "picture_pos": "2",
@@ -37,6 +38,7 @@ MAX_ID = 2**53 - 1  # the largest whole number that a browser keeps exactly
 COLUMNS = {"date": "Date", "days": "Days left", "subject": "Subject", "note": "Note", "kid": "Kid"}
 KID_GAPS = {"None": 0, "Small": 12, "Medium": 24, "Large": 48}
 NAME_HEIGHT = 38  # name of a kid
+LINE_HEIGHT = 28  # second line of a test, in portrait
 ROW_HEIGHTS = {"Tight": 28, "Normal": 34, "Wide": 44, "Extra wide": 56}
 TESTS_LOOK = {"style": "list", "gap": "Medium", "rows": "Normal", "side": False,
               "cols": ["date", "days", "subject", "note"]}
@@ -69,8 +71,8 @@ board_tried = {}  # stop -> time of the last failure
 weather_lock = threading.Lock()  # so an old city's forecast cannot overwrite a new one
 SIZES = {"small": 32, "medium": 48, "large": 80, "huge": 130}
 MIN_FONT = 16
-TEXT_WIDTH = 760
-BOTTOM = 460  # the "Updated" line is below this
+LANDSCAPE, PORTRAIT = (800, 480), (480, 800)  # a text or symbol keeps its LANDSCAPE place, scaled for PORTRAIT
+FOOTER = 20  # height of the "Updated" line
 MAX_MESSAGE = 1000
 MAX_BODY = 1024 * 1024
 MAX_UPLOAD = 20 * 1024 * 1024
@@ -159,6 +161,7 @@ def document():
         tests = [dict(zip(fields, row))
                  for row in db.execute("SELECT id, kid, subject, date, note FROM tests ORDER BY date, id")]
         return {"version": int(settings["version"]), "minutes": int(settings["minutes"]),
+                "portrait": settings["portrait"] == "1",
                 "quiet": {"on": settings["quiet"] == "1", "from": settings["quiet_from"], "to": settings["quiet_to"]},
                 "kids": kids, "tests": tests, "slides": read_slides(db)}
 
@@ -207,7 +210,11 @@ def unique(entries):
     return entries
 
 
-def check_item(data):
+def screen_size(portrait):
+    return PORTRAIT if portrait else LANDSCAPE
+
+
+def check_item(data, screen):
     kind = one_of(data["kind"], ("text", "symbol"))
     if kind == "text":
         text = plain(data["text"], MAX_MESSAGE, "The text").replace("\r\n", "\n")
@@ -215,7 +222,7 @@ def check_item(data):
         text = one_of(data["text"], tuple(SYMBOLS))
     item = {"id": whole(data["id"], 1, MAX_ID), "kind": kind, "text": text, "size": one_of(data["size"], SIZES),
             "x": whole(data["x"], 0, 800), "y": whole(data["y"], 0, 480)}
-    if kind == "text" and not layout(text, item["size"])[3]:
+    if kind == "text" and not layout(text, item["size"], screen)[3]:
         raise Refused("The text is too long for one slide.")
     return item
 
@@ -240,7 +247,7 @@ def check_stop(number):
     return number
 
 
-def check_slide(data, photos):
+def check_slide(data, photos, screen):
     kind = one_of(data["type"], ("free", "weather", "tests", "departures"))
     slide = {"id": whole(data["id"], 1, MAX_ID), "type": kind, "hidden": data["hidden"] is True}
     if kind == "free":
@@ -250,7 +257,7 @@ def check_slide(data, photos):
         if not isinstance(data["items"], list) or len(data["items"]) > MAX_ITEMS:
             raise Refused(f"A slide can have up to {MAX_ITEMS} texts and symbols.")
         return slide | {"photo": photo, "crop": whole(data["crop"], 0, 100),
-                        "items": unique([check_item(item) for item in data["items"]])}
+                        "items": unique([check_item(item, screen) for item in data["items"]])}
     look = data["look"]
     if kind == "departures":
         return slide | {"look": check_departures(look)}
@@ -296,8 +303,8 @@ def check_school(data):
     return kids, sorted(unique(tests), key=lambda test: (test["date"], test["id"]))
 
 
-def check_slides(data, photos):
-    slides = unique([check_slide(slide, photos) for slide in data["slides"]])
+def check_slides(data, photos, screen):
+    slides = unique([check_slide(slide, photos, screen) for slide in data["slides"]])
     if len(slides) > MAX_SLIDES:
         raise Refused(f"You can have up to {MAX_SLIDES} slides.")
     if all(slide["hidden"] for slide in slides):
@@ -317,7 +324,8 @@ def save(data):
             return None
         minutes, quiet = whole(data["minutes"], 1, 1440), check_quiet(data["quiet"])
         kids, tests = check_school(data)
-        slides = check_slides(data, picture_numbers(db))
+        portrait = data["portrait"] is True
+        slides = check_slides(data, picture_numbers(db), screen_size(portrait))
         for number in used_pictures(read_slides(db)) - used_pictures(slides):
             if picture_path(number).exists():
                 os.utime(picture_path(number))  # the time for Undo starts now
@@ -328,7 +336,8 @@ def save(data):
                        " VALUES (:id, :kid, :subject, :date, :note)", tests)
         write_slides(db, slides)
         db.executemany("INSERT OR REPLACE INTO settings VALUES (?, ?)",
-                       [("minutes", str(minutes)), ("version", str(version + 1)), *quiet.items()])
+                       [("minutes", str(minutes)), ("version", str(version + 1)),
+                        ("portrait", "1" if portrait else "0"), *quiet.items()])
     weather_wanted.set()
     return version + 1
 
@@ -382,7 +391,8 @@ def add_picture(data):
             upright = ImageOps.exif_transpose(original).convert("RGBA")
         flat = Image.alpha_composite(Image.new("RGBA", upright.size, "white"), upright)
         # only this result is kept, so location data in the photo is dropped
-        result = ImageOps.cover(flat.convert("L"), (800, 480))
+        # up to 800 high if the photo has that many dots, so it is also sharp in portrait
+        result = ImageOps.cover(flat.convert("L"), (800, max(480, min(800, *flat.size))))
     except Refused:
         raise
     except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
@@ -457,16 +467,23 @@ def wrap(text, font, width):
 
 
 @lru_cache(maxsize=500)  # a long text takes a while, and each save checks every text again
-def fit(message, size):
+def fit(message, size, screen):
     """(font size, lines, line height, True if it fits): the largest font up to "size" that fits the screen."""
-    def attempt(points):
-        lines, line_height = wrap(message, load_font(points), TEXT_WIDTH), points * 5 // 4
-        return points, tuple(lines), line_height, len(lines) * line_height <= BOTTOM - 10
+    room, bottom = screen[0] - 40, screen[1] - FOOTER
 
-    best = attempt(SIZES[size])
+    def attempt(points):
+        lines, line_height = wrap(message, load_font(points), room), points * 5 // 4
+        return points, tuple(lines), line_height, len(lines) * line_height <= bottom - 10
+
+    largest = SIZES[size]
+    if screen == PORTRAIT:  # rather a smaller font than a broken word, unless the word is very long
+        def whole_words(points):
+            return all(width_of(word, load_font(points)) <= room for word in message.split())
+        largest = next((points for points in range(largest, 23, -2) if whole_words(points)), largest)
+    best = attempt(largest)
     if best[3]:
         return best
-    best, low, high = attempt(MIN_FONT), MIN_FONT, SIZES[size]
+    best, low, high = attempt(MIN_FONT), MIN_FONT, largest
     while best[3] and high - low > 1:
         middle = attempt((low + high) // 2)
         if middle[3]:
@@ -476,8 +493,8 @@ def fit(message, size):
     return best
 
 
-def layout(message, size):
-    points, lines, line_height, fits = fit(message, size)
+def layout(message, size, screen):
+    points, lines, line_height, fits = fit(message, size, screen)
     return load_font(points), lines, line_height, fits
 
 
@@ -765,7 +782,10 @@ def icon_mask(kind, size):
 
 
 def draw_weather(image, draw, settings, look):
-    def write(x, y, text, size, anchor="mm", width=760):
+    portrait = image.size == PORTRAIT
+    middle, full = image.width // 2, image.width - 32
+
+    def write(x, y, text, size, anchor="mm", width=full - 8):
         draw.text((x, y), text, font=fitted(text, size, width), fill=0, anchor=anchor)
 
     def icon(kind, x, y, size):
@@ -781,8 +801,8 @@ def draw_weather(image, draw, settings, look):
         now = datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(seconds=forecast["offset"])  # in the city
         days = upcoming(forecast, now.date().isoformat())
     if not days:
-        write(400, 40, settings["city"], 48)
-        write(400, 220, "No weather data", 48)
+        write(middle, 40, settings["city"], 48)
+        write(middle, 220, "No weather data", 48)
         return
     city = settings["city"]
     if time.time() - float(settings["fetched"]) > WEATHER_LATE:
@@ -796,7 +816,22 @@ def draw_weather(image, draw, settings, look):
     facts += [values[name] for name in WEATHER_FACTS if name in look["show"]]
     kind = icon_kind(forecast["code"], forecast["is_day"])
 
+    def fact_rows(top, height):
+        for number, (name, value) in enumerate(facts):
+            y = top + round((number + 0.5) * height)
+            write(16, y, name, 26, "lm", 170)
+            write(464, y, value, 26, "rm", 260)
+
     def head():
+        if portrait:
+            icon(kind, 95, 88, 150)
+            write(190, 78, degrees(forecast["now"]), 110, "lm", 274)
+            write(190, 150, condition(forecast["code"]), 26, "lm", 274)
+            write(16, 188, city, 26, "lm", 448)
+            rule(16, 210, 448)
+            fact_rows(216, 170 / len(facts))
+            rule(16, 392, 448)
+            return
         icon(kind, 80, 80, 138)
         write(172, 74, degrees(forecast["now"]), 100, "lm", 290)
         write(172, 140, condition(forecast["code"]), 24, "lm", 285)
@@ -810,27 +845,28 @@ def draw_weather(image, draw, settings, look):
 
     def chart(top, bottom, icons):
         """Temperature line and rain bars for the next 24 hours."""
+        step, wide, every = (17.4, 14, 4) if portrait else (31.3, 22, 3)
         start = now.strftime("%Y-%m-%dT%H:00")
         hours = [hour for hour in forecast["hours"] if hour[0] >= start][:24]
         known = [hour[1] for hour in hours if hour[1] is not None]
         if not known:
-            return write(400, (top + bottom) // 2, "No hourly data", 24)
+            return write(middle, (top + bottom) // 2, "No hourly data", 24)
         base, bar = bottom - 24, (bottom - top) * 0.38
         high, low = top + (88 if icons else 30), base - bar - 8
         span = max(known) - min(known) or 1
 
         def spot(number, value):
-            return 40 + number * 31.3, low - (value - min(known)) / span * (low - high)
+            return 40 + number * step, low - (value - min(known)) / span * (low - high)
 
         for number, hour in enumerate(hours):
             height = round((hour[2] or 0) / 100 * bar)
-            for x in range(0, 22, 4) if height else ():
-                rule(round(40 + number * 31.3) - 11 + x, base - height, 2, height)
-        rule(16, base, 768)
+            for x in range(0, wide, 4) if height else ():
+                rule(round(40 + number * step) - wide // 2 + x, base - height, 2, height)
+        rule(16, base, full)
         points = [spot(number, hour[1]) for number, hour in enumerate(hours) if hour[1] is not None]
         draw.line(points, fill=0, width=4, joint="curve")
-        for number, hour in list(enumerate(hours))[::3]:
-            x = 40 + number * 31.3
+        for number, hour in list(enumerate(hours))[::every]:
+            x = 40 + number * step
             write(x, bottom - 10, hour[0][11:16], 20)
             if hour[1] is not None:
                 near = [spot(n, hours[n][1])[1] for n in (number - 1, number, number + 1)
@@ -838,8 +874,16 @@ def draw_weather(image, draw, settings, look):
                 write(x, min(near) - 19, degrees(hour[1]), 24)  # clear of a steep line
             if icons:
                 icon(icon_kind(hour[3], hour[4]), x, top + 28, 60)
-        write(784, bottom - 10, "Rain", 16, "rm")
+        write(image.width - 16, bottom - 10, "Rain", 16, "rm")
 
+    if look["view"] == "simple" and portrait:
+        write(240, 34, city, 32)
+        icon(kind, 240, 205, 290)
+        write(240, 425, degrees(forecast["now"]), 190)
+        write(240, 550, condition(forecast["code"]), 40)
+        rule(16, 594, 448)
+        fact_rows(600, min(50, 174 / len(facts)))
+        return
     if look["view"] == "simple":
         write(400, 30, city, 32)
         icon(kind, 215, 185, 290)
@@ -852,6 +896,19 @@ def draw_weather(image, draw, settings, look):
             write(16 + width * (number + 0.5), 420, value, 30, width=width - 12)
         return
     head()
+    if portrait:
+        if look["view"] == "hours":
+            chart(400, 778, True)
+            return
+        chart(398, 570, False)
+        for number, day in enumerate(days[1:4]):
+            y = 610 + number * 66
+            rule(16, y - 33, 448)
+            write(16, y, date.fromisoformat(day[0]).strftime("%a %d.%m."), 24, "lm", 150)
+            icon(icon_kind(day[1]), 200, y, 62)
+            write(250, y - 13, f"{degrees(day[2])} / {degrees(day[3])}", 28, "lm", 214)
+            write(250, y + 17, f"Rain {percent(day[4])}", 20, "lm", 214)
+        return
     rule(16, 194, 768)
     if look["view"] == "hours":
         chart(202, 458, True)
@@ -880,11 +937,11 @@ def cell(test, column, kids):
     return kids[test["kid"]] if column == "kid" else test[column]
 
 
-def place_tests(kids, tests, look):
+def place_tests(kids, tests, look, screen=LANDSCAPE, lines=1):
     """Fit the soonest tests on the slide: ([(kid name or "", tests, x, y)], number left out)."""
-    row, title = row_height(look), look["style"] == "table"
+    row, title = row_height(look, screen, lines), look["style"] == "table"
     merged = "kid" in look["cols"]  # then all kids share one list
-    across = 2 if look["side"] and not merged else 1
+    across = 2 if narrow(look, screen) else 1
     for shown in range(len(tests), -1, -1):
         groups = [("", tests[:shown])] if merged else [
             (kid["name"], [test for test in tests[:shown] if test["kid"] == kid["id"]]) for kid in kids]
@@ -897,16 +954,18 @@ def place_tests(kids, tests, look):
             placed += [(name, theirs, 16 + 392 * number, y) for number, (name, theirs) in enumerate(pair)]
             y += max((NAME_HEIGHT if name else 0) + (title + len(theirs)) * row for name, theirs in pair)
         more = len(tests) - shown
-        if y + (row if more else 0) <= BOTTOM:
+        if y + (row if more else 0) <= screen[1] - FOOTER:
             return placed, more, y
 
 
-def row_height(look):
-    return ROW_HEIGHTS[look["rows"]] - (2 if narrow(look) else 0)
+def row_height(look, screen=LANDSCAPE, lines=1):
+    """Height of one test. In portrait it can have two lines."""
+    return ROW_HEIGHTS[look["rows"]] - (2 if narrow(look, screen) else 0) + (lines - 1) * LINE_HEIGHT
 
 
-def narrow(look):
-    return look["side"] and "kid" not in look["cols"]
+def narrow(look, screen):
+    """Two kids side by side. Portrait has no room for that."""
+    return look["side"] and "kid" not in look["cols"] and screen == LANDSCAPE
 
 
 def column_widths(wanted, columns, total):
@@ -927,22 +986,37 @@ def shortened(text, font, width):
     return text + "…"
 
 
-def draw_tests(draw, kids, tests, look):
+def draw_tests(draw, kids, tests, look, screen):
     tests = upcoming_tests(tests)
     if not tests:
-        draw.text((400, 220), "No upcoming tests", font=load_font(48), fill=0, anchor="mm")
+        text = "No upcoming tests"
+        draw.text((screen[0] // 2, 220), text, font=fitted(text, 48, screen[0] - 32), fill=0, anchor="mm")
         return
-    placed, more, end = place_tests(kids, tests, look)
-    table, columns, row = look["style"] == "table", look["cols"], row_height(look)
-    total, font = (376, load_font(20)) if narrow(look) else (768, load_font(24))
+    table, total, font = look["style"] == "table", screen[0] - 32, load_font(24)
+    if narrow(look, screen):
+        total, font = 376, load_font(20)
     names, pad = {kid["id"]: kid["name"] for kid in kids}, 8
-    wanted = []
-    for column in columns:
+
+    def wanted(column):
         texts = [cell(test, column, names) for test in tests] + ([COLUMNS[column]] if table else [])
-        wanted.append(math.ceil(max(width_of(text, font) for text in texts)) + 2 * pad + (0 if table else 8))
-    widths = column_widths(wanted, columns, total)
+        return math.ceil(max(width_of(text, font) for text in texts)) + 2 * pad + (0 if table else 8)
+
+    lines = [look["cols"]]
+    if screen == PORTRAIT and sum(map(wanted, look["cols"])) > total:  # day on one line, the long texts below it
+        short = [column for column in look["cols"] if column in ("date", "days")]
+        lines = [line for line in (short, [column for column in look["cols"] if column not in short]) if line]
+    widths = [column_widths([wanted(column) for column in line], line, total) for line in lines]
+    if len(lines) == 2 and min(map(len, lines)) > 1:  # the second columns start at the same place
+        start = max(line[0] for line in widths)
+        for line in widths:
+            line[1] = min(line[1], total - start - sum(line[2:]))
+            line[0] = start
     if table:
-        widths[-1] += total - sum(widths)
+        for line in widths:
+            line[-1] += total - sum(line)
+    placed, more, end = place_tests(kids, tests, look, screen, len(lines))
+    row = row_height(look, screen, len(lines))
+    first = row_height(look, screen) // 2 + 1  # middle of the first line
 
     def write(x, y, text, font, width):
         draw.text((x, y), shortened(text, font, width), font=font, fill=0, anchor="lm")
@@ -955,21 +1029,23 @@ def draw_tests(draw, kids, tests, look):
             if not table:
                 draw.line((left, y - 3, right, y - 3), fill=0)
         top = y
-        rows = [[cell(test, column, names) for column in columns] for test in theirs]
-        for texts in ([[COLUMNS[column] for column in columns]] if table else []) + rows:
-            x = left
-            for text, width in zip(texts, widths):
-                write(x + pad, y + row // 2 + 1, text, font, width - 2 * pad + 2)
-                x += width
+        for test in ([None] if table else []) + theirs:  # None is the header
+            for number, line in enumerate(lines):
+                x = left
+                for column, width in zip(line, widths[number]):
+                    text = cell(test, column, names) if test else COLUMNS[column]
+                    write(x + pad, y + first + number * LINE_HEIGHT, text, font, width - 2 * pad + 2)
+                    x += width
             y += row
             if table:
                 draw.line((left, y, right, y), fill=0)
         if table:
             draw.line((left, top, right, top), fill=0)
-            for x in [left + sum(widths[:number]) for number in range(len(widths))] + [right]:
+            inner = [left + sum(widths[0][:number]) for number in range(1, len(widths[0]))] if len(lines) == 1 else []
+            for x in [left, *inner, right]:
                 draw.line((x, top, x, y), fill=0)
     if more:
-        write(24, end + row // 2 + 1, f"+{more} more", font, 444)
+        write(24, end + first, f"+{more} more", font, 444)
 
 
 def line_order(line):
@@ -981,9 +1057,10 @@ def directions(departures):
     return sorted({(line, to) for _, _, line, to in departures}, key=lambda pair: (line_order(pair[0]), pair[1]))
 
 
-def draw_departures(draw, look):
+def draw_departures(draw, look, screen):
+    portrait, right = screen == PORTRAIT, screen[0] - 16
     if not look["stop"]:
-        draw.text((400, 220), "Choose a stop", font=load_font(48), fill=0, anchor="mm")
+        draw.text((screen[0] // 2, 220), "Choose a stop", font=load_font(48), fill=0, anchor="mm")
         return
     fetched, departures = stored_board(look["stop"]["id"])
     now, own = time.time(), {(entry["line"], entry["to"]): entry for entry in look["lines"]}
@@ -1005,6 +1082,16 @@ def draw_departures(draw, look):
         font = load_font(size)
         draw.text((x, y), shortened(text, font, width), font=font, fill=0, anchor="lm")
 
+    def header(remarks):
+        """The name of the stop. Returns where the space below it starts."""
+        remark, small, below = ", ".join(remarks), load_font(20), 28 if portrait and remarks else 0
+        room = right - 16 - (width_of(remark, small) + 24 if remark and not below else 0)
+        font = fitted(look["stop"]["name"], 36, room)
+        draw.text((16, 32), shortened(look["stop"]["name"], font, room), font=font, fill=0, anchor="lm")
+        draw.text((16, 70) if below else (right, 32), remark, font=small, fill=0, anchor="lm" if below else "rm")
+        draw.rectangle((16, 60 + below, right - 1, 61 + below), fill=0)
+        return 64 + below
+
     remarks = []
     if fetched and now - fetched > VVS_LATE:
         remarks.append(datetime.fromtimestamp(fetched).strftime("as of %H:%M" if now - fetched < 12 * 3600
@@ -1014,40 +1101,44 @@ def draw_departures(draw, look):
         for planned, expected, line, text in coming:  # the same text for two directions puts them in one row
             groups.setdefault((line, text), []).append((planned, expected))
         names = sorted(groups, key=lambda pair: (line_order(pair[0]), pair[1]))
-        if len(names) > 6:
-            remarks.insert(0, f"+{len(names) - 6} more directions")
-        names = names[:6]
-        height = min(96, 396 // max(1, len(names)))
+        most = (screen[1] - FOOTER - 64) // 66
+        if len(names) > most:
+            remarks.insert(0, f"+{len(names) - most} more directions")
+        start = header(remarks)
+        room = screen[1] - FOOTER - start
+        names = names[:most]
+        height = min(96, room // max(1, len(names)))
         for number, (line, text) in enumerate(names):
-            top = 64 + number * height
+            top = start + number * height
             if number:
-                draw.line((16, top, 783, top), fill=0)
+                draw.line((16, top, right - 1, top), fill=0)
             badge(top + height // 4 + 2, 16, line)
-            write(96, top + height // 4 + 2, text, 28, 688)
-            for place, (planned, expected) in enumerate(groups[line, text][:6]):
+            write(96, top + height // 4 + 2, text, 28, right - 96)
+            for place, (planned, expected) in enumerate(groups[line, text][:3 if portrait else 6]):
                 x, y = 16 + place * 130, top + height * 3 // 4
                 time_text, late = clock(planned, expected)
                 write(x, y, time_text, 26, 90)
                 write(x + 80, y + 2, late, 18, 48)
     else:
-        for number, (planned, expected, line, text) in enumerate(coming[:8]):
-            y = 88 + number * 48
+        start = header(remarks)
+        for number, (planned, expected, line, text) in enumerate(coming[:(screen[1] - FOOTER - start) // 48]):
+            y = start + 24 + number * 48
             if number:
-                draw.line((16, y - 24, 783, y - 24), fill=0)
+                draw.line((16, y - 24, right - 1, y - 24), fill=0)
             time_text, late = clock(planned, expected)
+            if portrait:
+                write(16, y, time_text, 28, 84)
+                write(98, y + 2, late, 18, 42)
+                badge(y, 142, line)
+                write(218, y, text, 24, right - 218)
+                continue
             write(16, y, time_text, 32, 100)
             write(116, y + 2, late, 22, 52)
             badge(y, 176, line)
             write(258, y, text, 32, 526)
     if not coming:
-        draw.text((400, 220), "No departures found" if fetched else "No answer from VVS", font=load_font(40), fill=0,
-                  anchor="mm")
-    remark = ", ".join(remarks)
-    room = 768 - (width_of(remark, load_font(20)) + 24 if remark else 0)
-    draw.text((784, 32), remark, font=load_font(20), fill=0, anchor="rm")
-    draw.text((16, 32), shortened(look["stop"]["name"], fitted(look["stop"]["name"], 36, room), room),
-              font=fitted(look["stop"]["name"], 36, room), fill=0, anchor="lm")
-    draw.rectangle((16, 60, 783, 61), fill=0)
+        text = "No departures found" if fetched else "No answer from VVS"
+        draw.text((screen[0] // 2, 220), text, font=fitted(text, 40, screen[0] - 32), fill=0, anchor="mm")
 
 
 def ink(symbol, font):
@@ -1064,16 +1155,16 @@ def symbol_font(symbol, size):
     return font, ink(symbol, font)
 
 
-def item_box(item):
+def item_box(item, screen):
     """(centre x, centre y, width, height), moved so that all of it is on the screen."""
     if item["kind"] == "symbol":
         width = height = SIZES[item["size"]] * 5 // 4
     else:
-        font, lines, line_height, _ = layout(item["text"], item["size"])
+        font, lines, line_height, _ = layout(item["text"], item["size"], screen)
         width = max(40, math.ceil(max(width_of(line, font) for line in lines)) + 16)
         height = len(lines) * line_height + 6
-    x = min(max(item["x"], width / 2), 800 - width / 2)
-    y = min(max(item["y"], height / 2), 480 - height / 2)
+    x = min(max(item["x"] * screen[0] / 800, width / 2), screen[0] - width / 2)
+    y = min(max(item["y"] * screen[1] / 480, height / 2), screen[1] - height / 2)
     return x, y, width, height
 
 
@@ -1081,55 +1172,64 @@ def draw_free(image, draw, slide):
     if slide["photo"] and picture_path(slide["photo"]).exists():  # a lost file must not stop the device
         centre = slide["crop"] / 100  # only the longer side is cropped
         with Image.open(picture_path(slide["photo"])) as stored:
-            image.paste(ImageOps.fit(stored, (800, 480), centering=(centre, centre)).convert("1"))  # dithered
+            image.paste(ImageOps.fit(stored, image.size, centering=(centre, centre)).convert("1"))  # dithered
     for item in slide["items"]:
-        x, y, width, height = item_box(item)
+        x, y, width, height = item_box(item, image.size)
         if slide["photo"] and item["text"].strip():
             draw.rectangle((x - width / 2, y - height / 2, x + width / 2, y + height / 2), fill=1)  # readable
         if item["kind"] == "symbol":
             font, (left, top, right, bottom) = symbol_font(item["text"], SIZES[item["size"]])
             draw.text((x - (left + right) / 2, y - (top + bottom) / 2), item["text"], font=font, fill=0)
             continue
-        font, lines, line_height, _ = layout(item["text"], item["size"])
+        font, lines, line_height, _ = layout(item["text"], item["size"], image.size)
         for number, line in enumerate(lines):
             down = (number - (len(lines) - 1) / 2) * line_height
             draw.text((x, y + down), line, font=font, fill=0, anchor="mm")
 
 
-def render(slide, kids, tests):
-    """The one source for the device image and the preview (mode "1", 800 x 480)."""
+def render(slide, kids, tests, portrait=False):
+    """The one source for the device image and the preview, upright (mode "1")."""
     settings = load()
-    image = Image.new("1", (800, 480), 1)
+    screen = width, height = screen_size(portrait)
+    image = Image.new("1", screen, 1)
     draw = ImageDraw.Draw(image)
     if slide["type"] == "weather":
         draw_weather(image, draw, settings, slide["look"])
     elif slide["type"] == "tests":
-        draw_tests(draw, kids, tests, slide["look"])
+        draw_tests(draw, kids, tests, slide["look"], screen)
     elif slide["type"] == "departures":
-        draw_departures(draw, slide["look"])
+        draw_departures(draw, slide["look"], screen)
     else:
         draw_free(image, draw, slide)
 
     small = load_font(12)
     updated = datetime.now().strftime("Updated %d.%m.%Y %H:%M")
-    draw.rectangle((2, 463, 10 + draw.textlength(updated, font=small), 479), fill=1)  # readable on pictures
-    draw.text((6, 472), updated, font=small, fill=0, anchor="lm")
+    draw.rectangle((2, height - 17, 10 + draw.textlength(updated, font=small), height - 1), fill=1)  # readable on pictures
+    draw.text((6, height - 8), updated, font=small, fill=0, anchor="lm")
     if settings["battery"] and float(settings["battery"]) < LOW_BATTERY_VOLTS:
-        draw.rectangle((684, 460, 799, 479), fill=0)
-        draw.text((742, 470), "Battery low", font=load_font(16), fill=1, anchor="mm")
+        draw.rectangle((width - 116, height - 20, width - 1, height - 1), fill=0)
+        draw.text((width - 58, height - 10), "Battery low", font=load_font(16), fill=1, anchor="mm")
     return image
+
+
+def panel_bytes(image):
+    """The picture in the panel format: 800 x 480, MSB first, 1 = white."""
+    if image.size == PORTRAIT:  # the panel is always 800 x 480. Its left edge is at the top now.
+        image = image.transpose(Image.Transpose.ROTATE_90)
+    return image.tobytes()
 
 
 def preview(data):
     """Draw a slide that is not saved yet. The page shows this picture while you edit."""
+    portrait = data.get("portrait") is True
     kids, tests = check_school(data)
     with closing(connect()) as db:
         photos = picture_numbers(db)
-    slide = check_slide(data["slide"], photos)
+    slide = check_slide(data["slide"], photos, screen_size(portrait))
     get_ready(slide)
-    return {"png": base64.b64encode(to_png(render(slide, kids, tests))).decode(),
+    return {"png": base64.b64encode(to_png(render(slide, kids, tests, portrait))).decode(),
             "directions": directions(stored_board(stop_of(slide))[1]) if stop_of(slide) else [],
-            "boxes": {item["id"]: item_box(item) for item in slide.get("items", [])}}
+            "boxes": {item["id"]: item_box(item, screen_size(portrait)) for item in slide.get("items", [])}}
 
 
 def to_png(image):
@@ -1202,7 +1302,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             slide = slide or select(True)[0]  # what the next timed update shows
             get_ready(slide)
-            self.reply("image/png", to_png(render(slide, doc["kids"], doc["tests"])))
+            self.reply("image/png", to_png(render(slide, doc["kids"], doc["tests"], doc["portrait"])))
         elif url.path == "/image.raw":
             # store first, so a low battery warning is already in this image
             remember_device(self.headers)
@@ -1213,8 +1313,8 @@ class Handler(BaseHTTPRequestHandler):
                 store(slide=str(slide["id"]), spot=str(place))
             get_ready(slide)
             doc = document()
-            # tobytes() is already the panel format: MSB first, 1 = white
-            self.reply("application/octet-stream", render(slide, doc["kids"], doc["tests"]).tobytes(),
+            image = render(slide, doc["kids"], doc["tests"], doc["portrait"])
+            self.reply("application/octet-stream", panel_bytes(image),
                        {"X-Sleep-Seconds": str(sleep_seconds(doc, datetime.now()))})
         else:
             self.send_error(404)

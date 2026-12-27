@@ -665,6 +665,82 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(server.column_widths([130, 300, 110, 500], columns, 768), [130, 264, 110, 264])
         self.assertEqual(sum(server.column_widths([300, 60, 300, 60], columns, 376)), 376)
 
+    # ---- portrait
+
+    def test_portrait_turns_every_slide_and_back(self):
+        photo = self.upload(picture_bytes((1200, 900), black_box=(0, 0, 600, 900)))["photo"]
+        slides = [self.text_slide(1), self.photo_slide(2, photo), self.weather_slide(), self.school_slide(),
+                  self.departures_slide()]
+        data = self.school_data(3)
+        self.assertIs(server.document()["portrait"], False)  # also after an update of the program
+        self.save(slides=slides, **data)
+        server.refresh_weather()
+        server.refresh_board(STOP["id"])
+        landscape = [server.render(slide, **data).tobytes()[:46000] for slide in slides]
+        self.assertIs(self.save(portrait=True)["portrait"], True)
+        for slide in slides[1:] + slides[:1]:
+            headers, raw = self.fetch("/image.raw", {"X-Wake": "timer"})
+            self.assertEqual((headers["Content-Length"], headers["Content-Type"]), ("48000", "application/octet-stream"))
+            seen = Image.frombytes("1", (800, 480), raw).transpose(Image.Transpose.ROTATE_270)  # device turned clockwise
+            _, saved = self.fetch(f"/preview.png?slide={slide['id']}")
+            edited = base64.b64decode(self.post("/preview", data | {"slide": slide, "portrait": True})["png"])
+            for png in (saved, edited):
+                picture = Image.open(io.BytesIO(png))
+                self.assertEqual(picture.size, (480, 800))
+                self.assertEqual(picture.convert("1").tobytes()[: 780 * 60], seen.tobytes()[: 780 * 60], slide["type"])
+        self.assertEqual(self.save(portrait=False)["slides"], slides)
+        self.assertEqual([server.render(slide, **data).tobytes()[:46000] for slide in slides], landscape)
+
+    def test_page_without_the_portrait_setting_cannot_save(self):
+        self.save(portrait=True)
+        old = server.document()
+        del old["portrait"]
+        self.assertIn("Reload", self.refused(400, "/save", old))
+        self.assertIs(server.document()["portrait"], True)
+
+    def test_portrait_keeps_the_place_and_the_words(self):
+        def box(text, size, x, y):
+            item = {"id": 1, "kind": "text", "text": text, "size": size, "x": x, "y": y}
+            return server.item_box(item, server.PORTRAIT)
+        self.assertEqual(box("Hi", "small", 400, 240)[:2], (240, 400))
+        for x, y in ((0, 0), (800, 480)):
+            left, top, width, height = box("Geburtstag", "huge", x, y)
+            self.assertTrue(left - width / 2 >= 0 and left + width / 2 <= 480 and top - height / 2 >= 0
+                            and top + height / 2 <= 800)
+        self.assertEqual(server.fit("Geburtstag morgen", "huge", server.PORTRAIT)[1], ("Geburtstag", "morgen"))
+        self.assertTrue(server.fit("W" * 1000, "huge", server.PORTRAIT)[3])
+
+    def ink_box(self, image):
+        """The box of the black dots above the footer."""
+        return server.ImageOps.invert(image.crop((0, 0, 480, 780)).convert("L")).getbbox()
+
+    def test_portrait_slides_stay_on_the_screen(self):
+        data = self.school_data(30, 3, subject="W" * 40, note="W" * 80)
+        for style in ("list", "table"):
+            for rows in server.ROW_HEIGHTS:
+                for side in (False, True):
+                    for cols in (["date", "days", "subject", "note"], ["kid", "subject", "date"], ["note"], ["date"]):
+                        slide = self.school_slide(style=style, rows=rows, side=side, cols=cols)
+                        box = self.ink_box(server.render(slide, **data, portrait=True))
+                        self.assertTrue(box[0] >= 14 and box[2] <= 466 and box[3] <= 780, (slide, box))
+        full = [ride(number, f"U{80 + number % 19}", "Sehr lange Richtung " * 4, late=number) for number in range(1, 90)]
+        for events, age in (([], 0), (full, 0), (full, 600), (full[:1], 100000)):
+            self.board(*events, age=age)
+            for view in server.DEPARTURE_VIEWS:
+                slide = self.departures_slide(view=view, stop=STOP | {"name": "Sehr langer Name " * 5})
+                box = self.ink_box(server.render(slide, [], [], True))
+                self.assertTrue(box[0] >= 14 and box[2] <= 466 and box[3] < 780, (view, box))
+        forecast = server.parse_forecast(FORECAST)
+        server.store(forecast=json.dumps(forecast), fetched=str(time.time() - server.WEATHER_LATE - 60))
+        for view in server.WEATHER_VIEWS:
+            for show in ([], list(server.WEATHER_FACTS)):
+                box = self.ink_box(server.render(self.weather_slide(view=view, show=show), [], [], True))
+                self.assertTrue(box[0] >= 4 and box[2] <= 476 and box[3] < 780, (view, box))
+
+    def test_new_photo_is_sharp_in_both_directions(self):
+        for size, stored in (((4000, 3000), [1067, 800]), ((900, 500), [900, 500]), ((600, 1200), [800, 1600])):
+            self.assertEqual(self.upload(picture_bytes(size))["size"], stored)
+
     # ---- U-Bahn departures
 
     def board(self, *events, age=0):

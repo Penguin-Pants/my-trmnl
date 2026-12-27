@@ -8,7 +8,7 @@
 :root{color-scheme:light dark;--desk:light-dark(#d9d9d9,#1b1b1b);--pane:light-dark(#fff,#282828);--ink:light-dark(#161616,#f1f1f1);--soft:light-dark(#575757,#b4b4b4);--line:light-dark(#c4c4c4,#484848);--act:light-dark(#1746c9,#9db8ff);--on:light-dark(#fff,#0d1a40);--tint:light-dark(#e6ecff,#2d3a62);--bad:light-dark(#b3201a,#ff9d96)}
 *{box-sizing:border-box;min-width:0}
 [hidden]{display:none!important}
-body{margin:0;background:var(--desk);color:var(--ink);font:16px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif;overflow-x:clip}
+body{--shape:5/3;margin:0;background:var(--desk);color:var(--ink);font:16px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif;overflow-x:clip}
 h1{font-size:22px;margin:0;line-height:1.1}
 h2{font-size:18px;margin:0 0 10px}
 h3{font-size:16px;margin:20px 0 4px}
@@ -44,7 +44,7 @@ nav{background:var(--pane);border-right:1px solid var(--line);display:flex;flex-
 #strip li.under{border-bottom-color:var(--act)}
 #strip button{width:100%;padding:3px;min-height:0;border:3px solid transparent;border-radius:6px;background:none;text-align:left;display:block}
 #strip button[aria-current=true]{border-color:var(--act)}
-#strip img{width:100%;aspect-ratio:5/3;display:block;background:#fff;border:1px solid var(--line)}
+#strip img{width:100%;aspect-ratio:var(--shape);display:block;background:#fff;border:1px solid var(--line)}
 #strip .off img{opacity:.3}
 #strip small{font-size:13px;color:var(--soft);display:flex;justify-content:space-between;padding-top:2px;gap:4px}
 #strip small span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -55,8 +55,8 @@ nav{background:var(--pane);border-right:1px solid var(--line);display:flex;flex-
 #work{overflow:auto;padding:12px 20px 20px;display:flex;flex-direction:column;gap:12px}
 .bar{display:flex;flex-wrap:wrap;gap:6px}
 #acts{justify-content:center}
-#stage{position:relative;width:100%;max-width:calc((100dvh - 250px)*5/3);margin:0 auto;flex:none;border:1px solid var(--line);box-shadow:0 2px 10px #0003;background:#fff}
-#stage>img{display:block;width:100%;aspect-ratio:5/3;-webkit-user-drag:none;user-select:none}
+#stage{position:relative;width:100%;max-width:calc((100dvh - 250px)*var(--shape));margin:0 auto;flex:none;border:1px solid var(--line);box-shadow:0 2px 10px #0003;background:#fff}
+#stage>img{display:block;width:100%;aspect-ratio:var(--shape);-webkit-user-drag:none;user-select:none}
 #stage.crop>img{cursor:ns-resize;touch-action:none}
 #stage.crop.wide>img{cursor:ew-resize}
 .item{position:absolute;transform:translate(-50%,-50%);border:2px dashed transparent;min-height:0!important;padding:0!important;background:none!important;border-radius:3px;cursor:move!important;touch-action:none}
@@ -106,6 +106,10 @@ nav{height:auto;position:relative;border-right:0;border-bottom:1px solid var(--l
 #work{padding:10px 12px}
 .bar button{padding:0 10px;flex:1 0 auto}
 aside{margin:0 0 90px;border-radius:0}}
+body.portrait{--shape:3/5}
+body.portrait #stage{max-width:max(240px,calc((100dvh - 250px)*var(--shape)))}
+body.portrait #strip img{width:104px;max-width:100%}
+@media(max-width:700px){body.portrait #strip li{flex-basis:88px}}
 </style>
 </head>
 <body>
@@ -114,6 +118,7 @@ aside{margin:0 0 90px;border-radius:0}}
 <label class="rate">Next slide every <input type="number" id="minutes" min="1" max="1440" step="1" required inputmode="numeric"> minutes</label>
 <div class="rate"><label class="pick"><input type="checkbox" id="quiet">Sleep</label>
 <span id="period" hidden><label class="rate">from <input type="time" id="from" required></label><label class="rate">to <input type="time" id="to" required></label></span></div>
+<label class="pick"><input type="checkbox" id="portrait">Portrait</label>
 <span class="soft" id="round"></span>
 <span class="soft" id="state" role="status">Loading</span>
 </header>
@@ -175,7 +180,6 @@ const TESTS_LOOK = { style: "list", gap: "Medium", rows: "Normal", side: false, 
 const WEATHER_LOOK = { view: "full", show: Object.keys(FACTS) };
 const BOARDS = { rows: "One row per direction", list: "One list by time" };
 const DEPARTURES_LOOK = { view: "rows", stop: null, lines: [] };
-const WIDTH = 800, HEIGHT = 480;
 
 const $ = id => document.getElementById(id);
 // every text from the server passes through here before it becomes HTML
@@ -188,16 +192,21 @@ const noon = text => new Date(text + "T12:00");
 const showDay = text => `${["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][noon(text).getDay()]} ${two(noon(text).getDate())}.${two(noon(text).getMonth() + 1)}.`;
 const daysLeft = text => { const days = Math.round((noon(text) - noon(inDays(0))) / 864e5); return ["today", "tomorrow"][days] || `in ${days} days`; };
 
-let doc;            // what the server stores: version, minutes, quiet, kids, tests, slides
+let doc;            // what the server stores: version, minutes, portrait, quiet, kids, tests, slides
 let info;           // what only the server changes: next, city, place, seen, battery, low
 let photos = {};    // number -> [width, height]
 let selected = 0, item = null, panel = "", tab = "list", editing = null;
 let lastKid = 0, lastDate = inDays(7), undoList = [], drag = null, typing = null, uploadTarget = "new", found = [];
-const shots = {};   // slide number -> { key, png, boxes, stop, directions }: pictures from the server
+const shots = {};   // slide number -> { key, portrait, png, boxes, stop, directions }: pictures from the server
 
 let lastId = 0;
 const newId = () => lastId = Math.max(lastId + 1, Date.now() * 1000 + Math.floor(Math.random() * 1000));
 const slide = () => doc.slides.find(entry => entry.id === selected) || doc.slides[0];
+// The size of the slide in dots. A text or symbol keeps its place on 800 x 480, also in portrait.
+const slideSize = () => doc.portrait ? [480, 800] : [800, 480];
+const toScreen = (x, y) => [x * slideSize()[0] / 800, y * slideSize()[1] / 480];
+const toStored = (x, y) => ({ x: Math.round(x * 800 / slideSize()[0]), y: Math.round(y * 480 / slideSize()[1]) });
+const shotOf = id => shots[id]?.portrait === doc.portrait ? shots[id] : undefined;  // not a picture of the other shape
 const chosen = () => (slide().items || []).find(entry => entry.id === item);
 const upcoming = () => doc.tests.filter(test => test.date >= inDays(0)).sort((a, b) => a.date < b.date ? -1 : a.date > b.date ? 1 : a.id - b.id);
 const visible = entry => !entry.hidden && !(entry.type === "tests" && !upcoming().length);
@@ -226,10 +235,10 @@ function status(text, bad = false) {
 }
 
 function accept(data) {
-  const { version, minutes, quiet, kids, tests, slides, photos: sizes, ...rest } = data;
+  const { version, minutes, portrait, quiet, kids, tests, slides, photos: sizes, ...rest } = data;
   photos = { ...photos, ...sizes };
   info = rest;
-  return { version, minutes, quiet, kids, tests, slides };
+  return { version, minutes, portrait, quiet, kids, tests, slides };
 }
 
 function showDevice() {
@@ -294,7 +303,7 @@ function replace(data) {
 
 // Ask the server for the picture of a slide, one at a time. The selected slide goes first,
 // and while you drag or type only the newest state is drawn.
-const keyOf = entry => JSON.stringify([entry.type, entry.photo, entry.crop, entry.items, entry.look,
+const keyOf = entry => JSON.stringify([doc.portrait, entry.type, entry.photo, entry.crop, entry.items, entry.look,
   entry.type === "tests" && [doc.kids, doc.tests, inDays(0)], entry.type === "weather" && [info.place, info.fetched],
   entry.type === "departures" && Math.floor(Date.now() / 3e5)]);  // new departures every 5 minutes
 let drawing = false;
@@ -304,10 +313,10 @@ async function drawPictures() {
   for (;;) {
     const entry = [slide(), ...doc.slides].find(other => shots[other.id]?.key !== keyOf(other));
     if (!entry) break;
-    const key = keyOf(entry), old = shots[entry.id];
+    const key = keyOf(entry), old = shots[entry.id], portrait = doc.portrait;
     try {
-      const data = await send("/preview", JSON.stringify({ slide: entry, kids: doc.kids, tests: doc.tests }));
-      shots[entry.id] = { key, png: "data:image/png;base64," + data.png, boxes: data.boxes, stop: entry.look?.stop?.id, directions: data.directions };
+      const data = await send("/preview", JSON.stringify({ slide: entry, kids: doc.kids, tests: doc.tests, portrait }));
+      shots[entry.id] = { key, portrait, png: "data:image/png;base64," + data.png, boxes: data.boxes, stop: entry.look?.stop?.id, directions: data.directions };
       // the directions can be new. Never replace the field that is in use: the next picture tries again.
       if (entry.id === slide().id && $("directions") && !$("directions").contains(document.activeElement)) $("directions").innerHTML = directionList(slide());
     } catch (error) {
@@ -320,7 +329,7 @@ async function drawPictures() {
 }
 
 function showPicture(id) {
-  const shot = shots[id], thumb = document.querySelector(`#strip [data-id="${id}"] img`);
+  const shot = shotOf(id), thumb = document.querySelector(`#strip [data-id="${id}"] img`);
   if (thumb && shot?.png) thumb.src = shot.png;
   if (id === slide().id) stage();
 }
@@ -359,18 +368,18 @@ function toast(text, canUndo = false) {
 
 // position of a part: the server measured it, or a guess for a new one
 function boxOf(part) {
-  const box = shots[slide().id]?.boxes?.[part.id], size = SIZES[part.size][1];
+  const box = shotOf(slide().id)?.boxes?.[part.id], size = SIZES[part.size][1], [wide, high] = slideSize(), [x, y] = toScreen(part.x, part.y);
   const [width, height] = box ? box.slice(2) : part.kind === "symbol" ? [size * 1.25, size * 1.25]
-    : [Math.min(776, part.text.length * size * 0.6 + 16), size * 1.25 + 6];
+    : [Math.min(wide - 24, part.text.length * size * 0.6 + 16), size * 1.25 + 6];
   const inside = (value, length, total) => Math.max(length / 2, Math.min(total - length / 2, value));
-  return { x: inside(part.x, width, WIDTH), y: inside(part.y, height, HEIGHT), width, height };
+  return { x: inside(x, width, wide), y: inside(y, height, high), width, height };
 }
 
 function addItem(part) {
   const box = boxOf(part);
   const taken = y => slide().items.some(other => {
     const there = boxOf(other);
-    return Math.abs(there.y - y) < (there.height + box.height) / 2 && Math.abs(there.x - part.x) < (there.width + box.width) / 2;
+    return Math.abs(there.y - toScreen(0, y)[1]) < (there.height + box.height) / 2 && Math.abs(there.x - box.x) < (there.width + box.width) / 2;
   });
   part.y = [220, 110, 340, 60, 400].find(y => !taken(y)) ?? 220;
   change(() => { slide().items.push(part); item = part.id; panel = ""; });
@@ -410,7 +419,7 @@ function strip() {
     const label = entry.hidden ? "Hidden" : visible(entry) ? nameOf(entry) : "Skipped, no tests";
     return `<li data-id="${entry.id}" draggable="true" class="${visible(entry) ? "" : "off"}"><span>${place + 1}</span>
       <button data-act="pick" aria-current="${entry.id === selected}" aria-label="Slide ${place + 1}, ${esc(nameOf(entry))}">
-      <img alt="" draggable="false" src="${shots[entry.id]?.png || "data:,"}"><small><span>${esc(label)}</span>${entry.id === info.next ? " <b>Next</b>" : ""}</small></button></li>`;
+      <img alt="" draggable="false" src="${shotOf(entry.id)?.png || "data:,"}"><small><span>${esc(label)}</span>${entry.id === info.next ? " <b>Next</b>" : ""}</small></button></li>`;
   }).join("");
   [$("strip").scrollLeft, $("strip").scrollTop] = scroll;
   showDevice();
@@ -431,9 +440,9 @@ function bars() {
 }
 
 function stage() {
-  const entry = slide(), shot = shots[entry.id], size = photos[entry.photo], image = $("stage").querySelector("img");
+  const entry = slide(), shot = shotOf(entry.id), size = photos[entry.photo], image = $("stage").querySelector("img"), [wide, high] = slideSize();
   image.src = shot?.png || "data:,";
-  $("stage").className = size ? "crop" + (size[0] / size[1] > WIDTH / HEIGHT ? " wide" : "") : "";
+  $("stage").className = size ? "crop" + (size[0] / size[1] > wide / high ? " wide" : "") : "";
   const old = [...$("stage").querySelectorAll(".item")], parts = entry.items || [];
   for (const part of parts) {
     let element = old.find(other => Number(other.dataset.id) === part.id);
@@ -444,7 +453,7 @@ function stage() {
       $("stage").append(element);
     }
     const box = boxOf(part);
-    element.style.cssText = `left:${box.x / 8}%;top:${box.y / 4.8}%;width:${box.width / 8}%;height:${box.height / 4.8}%`;
+    element.style.cssText = `left:${box.x / wide * 100}%;top:${box.y / high * 100}%;width:${box.width / wide * 100}%;height:${box.height / high * 100}%`;
     element.setAttribute("aria-pressed", part.id === item);
     element.setAttribute("aria-label", `${part.kind === "text" ? "Text" : "Symbol"} ${part.text}. Drag, or use the arrow keys.`);
   }
@@ -504,7 +513,8 @@ function layoutPanel(look) {
     + (merged ? '<p class="soft">Kid is a column, so all tests are in one list sorted by date.</p>'
       : group("Space between kids", choice("gap", same(GAPS), look.gap))
       + group("Kids", choice("side", [["false", "One below the other"], ["true", "Side by side"]], look.side)
-        + (look.side && look.cols.length > 3 ? '<p class="soft">Side by side is narrow. Three columns or fewer fit best.</p>' : "")))
+        + (look.side && doc.portrait ? '<p class="soft">Side by side needs landscape. In portrait the kids stay one below the other.</p>'
+          : look.side && look.cols.length > 3 ? '<p class="soft">Side by side is narrow. Three columns or fewer fit best.</p>' : "")))
     + `${group("Space between rows", choice("rows", same(ROWS), look.rows))}</div><h3>Columns</h3>${rows.join("")}`;
 }
 
@@ -577,6 +587,8 @@ function settings() {
   // an equal value is not written again: that would move the cursor in a time field
   for (const [id, value] of [["minutes", String(doc.minutes)], ["from", doc.quiet.from], ["to", doc.quiet.to]]) if ($(id).value !== value) $(id).value = value;
   $("quiet").checked = doc.quiet.on;
+  $("portrait").checked = doc.portrait;
+  document.body.classList.toggle("portrait", doc.portrait);
   $("period").hidden = !doc.quiet.on;
 }
 
@@ -752,6 +764,10 @@ $("minutes").onchange = event => {
   toast("Not changed. Enter whole minutes from 1 to 1440 (one day).");
 };
 $("quiet").onchange = event => change(() => doc.quiet.on = event.target.checked);
+$("portrait").onchange = event => {
+  change(() => doc.portrait = event.target.checked);
+  toast(doc.portrait ? "Portrait. Turn the device clockwise, so that its left edge is at the top." : "Landscape. Turn the device back.", true);
+};
 for (const id of ["from", "to"]) $(id).onkeydown = event => { if (event.key === "Enter") event.target.blur(); };
 // when the field is left, because a time is not complete while it is typed
 for (const id of ["from", "to"]) $(id).onblur = event => {
@@ -785,7 +801,7 @@ $("side").addEventListener("change", event => {
 
 $("stage").addEventListener("pointerdown", event => {
   if (!doc) return;
-  const element = event.target.closest(".item"), scale = WIDTH / $("stage").clientWidth;
+  const element = event.target.closest(".item"), [width, height] = slideSize(), scale = width / $("stage").clientWidth;
   if (element) {
     const part = slide().items.find(other => other.id === Number(element.dataset.id)), box = boxOf(part);
     if (item !== part.id) { item = part.id; panel = ""; bars(); side(); stage(); }
@@ -795,8 +811,8 @@ $("stage").addEventListener("pointerdown", event => {
     if (item) { item = null; side(); stage(); }
     const size = photos[slide().photo];
     if (!size) return;
-    const wide = size[0] / size[1] > WIDTH / HEIGHT, zoom = Math.max(WIDTH / size[0], HEIGHT / size[1]);
-    drag = { wide, x: event.clientX, y: event.clientY, crop: slide().crop, scale, spare: wide ? size[0] * zoom - WIDTH : size[1] * zoom - HEIGHT };
+    const wide = size[0] / size[1] > width / height, zoom = Math.max(width / size[0], height / size[1]);
+    drag = { wide, x: event.clientX, y: event.clientY, crop: slide().crop, scale, spare: wide ? size[0] * zoom - width : size[1] * zoom - height };
   }
   event.target.setPointerCapture(event.pointerId);
   event.preventDefault();
@@ -810,10 +826,9 @@ $("stage").addEventListener("pointermove", event => {
     drag.moved = true;
   }
   if (drag.part) {
-    Object.assign(drag.part, { x: drag.startX + right, y: drag.startY + down });
-    const box = boxOf(drag.part);
-    drag.part.x = Math.abs(box.x - 400) < 10 ? 400 : Math.round(box.x);
-    drag.part.y = Math.round(box.y);
+    Object.assign(drag.part, toStored(drag.startX + right, drag.startY + down));
+    const box = boxOf(drag.part), middle = slideSize()[0] / 2;
+    Object.assign(drag.part, toStored(Math.abs(box.x - middle) < 10 ? middle : box.x, box.y));
   } else if (drag.spare > 1) {
     slide().crop = Math.round(Math.max(0, Math.min(100, drag.crop - (drag.wide ? right : down) / drag.spare * 100)));
     if ($("crop")) $("crop").value = slide().crop;
@@ -835,9 +850,9 @@ $("stage").addEventListener("keydown", event => {
   event.preventDefault();
   const part = chosen(), box = boxOf(part);
   change(() => {
-    Object.assign(part, { x: box.x + step[0], y: box.y + step[1] });
+    Object.assign(part, toStored(box.x + step[0], box.y + step[1]));
     const inside = boxOf(part);
-    Object.assign(part, { x: Math.round(inside.x), y: Math.round(inside.y) });
+    Object.assign(part, toStored(inside.x, inside.y));
   });
 });
 
