@@ -253,7 +253,6 @@ async function save(options) {
     if (!drag && !held) strip();
   } catch (error) {
     if (error.status === 409) {
-      unsaved = false;
       await reload();
       toast("Changed on another device. The page now shows that version. Your last change was not saved.");
     } else {
@@ -267,13 +266,19 @@ async function save(options) {
 
 async function reload() {
   try {
-    doc = accept(await send("/state"));
+    replace(await send("/state"));
   } catch (error) {
     status(`${error.message} Reload the page.`, true);
-    return;
   }
+}
+
+// Drop what this page holds and show the document of the server.
+function replace(data) {
+  clearTimeout(saveTimer);
+  unsaved = refused = false;
+  doc = accept(data);
   undoList = [];
-  item = editing = null;
+  item = editing = typing = drag = null;
   if (!doc.slides.some(entry => entry.id === selected)) selected = doc.slides[0].id;
   status("All changes saved");
   render();
@@ -789,7 +794,9 @@ async function refresh() {
   try {
     const data = await send("/state");
     if (busy()) return;
-    if (data.version !== doc.version) { reload(); return; }
+    // a lower version is a late answer from before our own last save
+    if (data.version < doc.version) return;
+    if (data.version > doc.version) { replace(data); return; }
     accept(data);
     strip();
     drawPictures();
