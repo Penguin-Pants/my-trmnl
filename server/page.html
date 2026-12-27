@@ -179,7 +179,9 @@ const FACTS = { feels: "Feels like", rain: "Chance of rain", wind: "Wind", sun: 
 const TESTS_LOOK = { style: "list", gap: "Medium", rows: "Normal", side: false, cols: ["date", "days", "subject", "note"] };
 const WEATHER_LOOK = { view: "full", show: Object.keys(FACTS) };
 const BOARDS = { rows: "One row per direction", list: "One list by time" };
-const DEPARTURES_LOOK = { view: "rows", stop: null, lines: [] };
+const SPLITS = { "": "All together", below: "One below the other", beside: "Side by side" };
+const SIDES = ["Towards Hauptbahnhof", "Away from Hauptbahnhof"];
+const DEPARTURES_LOOK = { view: "rows", stop: null, lines: [], split: "", sides: SIDES };
 
 const $ = id => document.getElementById(id);
 // every text from the server passes through here before it becomes HTML
@@ -533,14 +535,17 @@ function directionsOf(entry) {
   const all = own.map(line => [line.line, line.to]);
   for (const [line, to] of known) if (!own.some(other => other.line === line && other.to === to)) all.push([line, to]);
   return all.sort((a, b) => a[0].localeCompare(b[0], "de", { numeric: true }) || a[1].localeCompare(b[1], "de"))
-    .map(([line, to]) => own.find(other => other.line === line && other.to === to) || { line, to, text: "", show: true });
+    .map(([line, to]) => ({ text: "", show: true, side: 0, ...own.find(other => other.line === line && other.to === to), line, to,
+      track: known.find(other => other[0] === line && other[1] === to)?.[2] || 1 }));
 }
 
 function setLine(data, values) {
   const lines = slide().look.lines, old = lines.find(other => other.line === data.line && other.to === data.to);
   if (old) Object.assign(old, values);
-  else lines.push({ line: data.line, to: data.to, text: "", show: true, ...values });
+  else lines.push({ line: data.line, to: data.to, text: "", show: true, side: 0, ...values });
 }
+
+const sidesOf = look => look.sides || SIDES;
 
 function directionList(entry) {
   const names = directionsOf(entry);
@@ -548,13 +553,19 @@ function directionList(entry) {
   return `<h3>${esc(entry.look.stop.name)}</h3>` + (names.length ? `<p class="soft">Untick a direction to leave it out. Type your own text to replace the VVS text.</p>${names.map(name => {
       const data = `data-line="${esc(name.line)}" data-to="${esc(name.to)}"`;
       return `<div class="gap"><label class="pick"><input type="checkbox" data-direction ${data} ${name.show ? "checked" : ""}>${esc(name.line)} ${esc(name.to)}</label>
-      <input data-own ${data} maxlength="60" autocomplete="off" aria-label="Your text for ${esc(name.line)} ${esc(name.to)}" placeholder="${esc(name.to)}" value="${esc(name.text)}"></div>`; }).join("")}`
+      <input data-own ${data} maxlength="60" autocomplete="off" aria-label="Your text for ${esc(name.line)} ${esc(name.to)}" placeholder="${esc(name.to)}" value="${esc(name.text)}">
+      ${entry.look.split ? `<select data-side ${data} aria-label="Side of the track for ${esc(name.line)} ${esc(name.to)}">${sidesOf(entry.look).map((side, place) =>
+        `<option value="${place + 1}" ${(name.side || name.track) === place + 1 ? "selected" : ""}>${esc(side || `Side ${place + 1}`)}</option>`).join("")}</select>` : ""}</div>`; }).join("")}`
     : '<p class="soft">No U-Bahn directions yet. VVS may not have answered, or the stop has no U-Bahn now.</p>');
 }
 
 function departuresPanel(entry) {
   const look = entry.look;
-  return `<h2>U-Bahn departures</h2><div class="gap">${group("Style", choice("view", Object.entries(BOARDS), look.view))}</div>
+  return `<h2>U-Bahn departures</h2><div class="gap">${group("Style", choice("view", Object.entries(BOARDS), look.view))}
+      ${group("Two sides of the track", choice("split", Object.entries(SPLITS), look.split || ""))}
+      ${look.split === "beside" && doc.portrait ? '<p class="soft">Side by side needs landscape. In portrait the sides stay one below the other.</p>' : ""}
+      ${look.split ? sidesOf(look).map((side, place) => `<label>Heading ${place + 1}<input data-head="${place}" maxlength="40" autocomplete="off" value="${esc(side)}"></label>`).join("")
+        + button("swap", "Swap the headings") + '<p class="soft">If a direction is on the wrong side, change it below.</p>' : ""}</div>
     <form data-form="stop"><label>${look.stop ? "Change the stop" : "Find your stop"}<input name="name" maxlength="80" required autocomplete="off"></label><button class="main">Search</button></form>
     ${found.map((stop, place) => `<div class="row"><button class="open" data-act="stop" data-value="${place}">${esc(stop.name)}</button></div>`).join("")}`
     + `<div id="directions">${directionList(entry)}</div>`
@@ -696,6 +707,7 @@ const actions = {
   newWeather: () => insert([{ id: newId(), type: "weather", hidden: false, look: copy(WEATHER_LOOK) }]),
   newTests: () => insert([{ id: newId(), type: "tests", hidden: false, look: copy(TESTS_LOOK) }]),
   newDepartures: () => insert([{ id: newId(), type: "departures", hidden: false, look: copy(DEPARTURES_LOOK) }]),
+  swap: () => setLook({ sides: [...sidesOf(slide().look)].reverse() }),
   stop: element => {
     const { id, short } = found[Number(element.dataset.value)], old = slide().look;
     found = [];
@@ -780,10 +792,14 @@ for (const id of ["from", "to"]) $(id).onblur = event => {
 
 // typing and the crop slider: one Undo step each, and the panel stays as it is
 $("side").addEventListener("input", event => {
-  const own = "own" in event.target.dataset, field = own ? `own ${event.target.dataset.line} ${event.target.dataset.to}` : event.target.id;
-  if (!own && field !== "words" && field !== "crop") return;
+  const own = "own" in event.target.dataset, head = event.target.dataset.head, field = head ? `head ${head}` : own ? `own ${event.target.dataset.line} ${event.target.dataset.to}` : event.target.id;
+  if (!own && !head && field !== "words" && field !== "crop") return;
   if (typing !== field + item) { remember(); typing = field + item; bars(); }
   if (own) setLine(event.target.dataset, { text: event.target.value });
+  else if (head) {
+    slide().look.sides = sidesOf(slide().look).map((side, place) => place === Number(head) ? event.target.value : side);
+    $("side").querySelectorAll(`[data-side] option[value="${Number(head) + 1}"]`).forEach(option => option.textContent = event.target.value || `Side ${Number(head) + 1}`);
+  }
   else if (field === "words") chosen().text = event.target.value;
   else slide().crop = Number(event.target.value);
   changed();
@@ -793,6 +809,7 @@ $("side").addEventListener("change", event => {
   typing = null;
   const { column, fact } = event.target.dataset, look = slide().look;
   if ("direction" in event.target.dataset) change(() => setLine(event.target.dataset, { show: event.target.checked }));
+  if ("side" in event.target.dataset) change(() => setLine(event.target.dataset, { side: Number(event.target.value) }));
   if (column) setLook({ cols: !event.target.checked ? look.cols.filter(name => name !== column) : column === "kid" ? [column, ...look.cols] : [...look.cols, column] });
   if (fact) setLook({ show: Object.keys(FACTS).filter(name => name === fact ? event.target.checked : look.show.includes(name)) });
 });

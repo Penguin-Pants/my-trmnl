@@ -768,7 +768,7 @@ class ServerTest(unittest.TestCase):
         shown = self.post("/preview", server.document() | {"slide": self.departures_slide()})
         picture = Image.open(io.BytesIO(base64.b64decode(shown["png"]))).convert("1").tobytes()
         self.assertEqual(picture[: 460 * 100], raw[: 460 * 100])  # the footer has the minute
-        self.assertEqual(shown["directions"], [["U91", "Nordstadt"], ["U92", "Messe"]])
+        self.assertEqual(shown["directions"], [["U91", "Nordstadt", 1], ["U92", "Messe", 1]])
         self.assertEqual(self.web.call_count, calls)  # one minute is new enough
 
     def test_vvs_failure_keeps_the_old_departures(self):
@@ -805,13 +805,13 @@ class ServerTest(unittest.TestCase):
         rides = server.parse_departures({"stopEvents": [
             ride(9, late=2), ride(3, isCancelled=True), ride(4, realtimeStatus=["TRIP_CANCELLED"]),
             ride(1, "42"), ride(2, "S1"), ride(7, "U91", "Nordstadt")]})
-        self.assertEqual([(line, to) for _, _, line, to in rides], [("U91", "Nordstadt"), ("U92", "Messe")])
+        self.assertEqual([(line, to) for _, _, line, to, _ in rides], [("U91", "Nordstadt"), ("U92", "Messe")])
         self.assertEqual(rides[1][1] - rides[1][0], 120)
 
     def test_own_direction_text_and_hidden_directions(self):
         self.board(ride(-5), ride(5, late=3), ride(9, "U91", "Nordstadt"))
-        own = [{"line": "U92", "to": "Messe", "text": "Messe (über Hbf)", "show": True},
-               {"line": "U91", "to": "Nordstadt", "text": "", "show": False}]
+        own = [{"line": "U92", "to": "Messe", "text": "Messe (über Hbf)", "show": True, "side": 0},
+               {"line": "U91", "to": "Nordstadt", "text": "", "show": False, "side": 2}]
         for view in server.DEPARTURE_VIEWS:
             texts = self.words(self.departures_slide(view=view))
             self.assertTrue({"Messe", "Nordstadt", "U91", "+3"} <= set(texts), texts)
@@ -821,6 +821,62 @@ class ServerTest(unittest.TestCase):
             self.assertEqual(sum(bool(re.fullmatch(r"\d\d:\d\d", text)) for text in texts), 1)  # the past one is gone
         self.save(slides=[self.departures_slide(lines=own)])
         self.assertEqual(server.document()["slides"][0]["look"]["lines"], own)
+
+    def test_split_by_side_of_the_track(self):
+        def on(track, *args):
+            return ride(*args, location={"properties": {"platform": track}})
+        self.board(on("2", 5), on("1", 7, "U91", "Nordstadt"), on("1", 9, "U92", "Westbad"), on("2", 12, "U91", "Kurzweg"))
+        _, departures = server.stored_board(STOP["id"])
+        self.assertEqual(server.directions(departures), [("U91", "Kurzweg", 2), ("U91", "Nordstadt", 1),
+                                                         ("U92", "Messe", 2), ("U92", "Westbad", 1)])
+
+        def order(portrait=False, **look):
+            texts, slide = [], self.departures_slide(sides=["Rein", "Raus"], **look)
+            with unittest.mock.patch.object(server, "render", lambda slide, kids, tests: render(slide, kids, tests, portrait)):
+                texts = self.words(slide)
+            return [text for text in texts if text in ("Rein", "Raus", "Messe", "Nordstadt", "Westbad", "Kurzweg", "No departures")]
+        render = server.render
+        own = [{"line": "U91", "to": "Kurzweg", "text": "", "show": True, "side": 1}]
+        for view in server.DEPARTURE_VIEWS:
+            for portrait in (False, True):
+                for split in ("below", "beside"):
+                    texts = order(portrait, view=view, split=split)
+                    self.assertEqual((texts[0], set(texts[1:3]), texts[3], set(texts[4:])),
+                                     ("Rein", {"Nordstadt", "Westbad"}, "Raus", {"Messe", "Kurzweg"}), texts)
+                    texts = order(portrait, view=view, split=split, lines=own)
+                    self.assertEqual(texts[-2:], ["Raus", "Messe"])
+                self.assertFalse({"Rein", "Raus"} & set(order(portrait, view=view)))
+        self.board(ride(5))  # VVS names no track
+        self.assertEqual(order(split="below"), ["Rein", "Messe", "Raus", "No departures"])
+        self.refused_save(slides=[self.departures_slide(split="x")])
+        self.refused_save(slides=[self.departures_slide(sides=["a"])])
+        self.refused_save(slides=[self.departures_slide(lines=[own[0] | {"side": 3}])])
+
+    def test_departures_from_before_the_split_still_work(self):
+        self.board(ride(5))
+        with closing(server.connect()) as db, db:
+            old = [departure[:4] for departure in server.stored_board(STOP["id"])[1]]
+            db.execute("UPDATE boards SET data = ?", (json.dumps(old),))
+            slide = self.departures_slide(lines=[{"line": "U92", "to": "Messe", "text": "Da", "show": True}])
+            for name in ("split", "sides"):
+                del slide["look"][name]
+            server.write_slides(db, [slide])
+        self.assertIn("Da", self.words(server.document()["slides"][0]))
+        self.assertEqual(self.save()["slides"][0]["look"]["split"], "")
+
+    def test_split_slides_stay_on_the_screen(self):
+        full = [ride(number, f"U{80 + number % 19}", "Sehr lange Richtung " * 4, late=number,
+                     location={"properties": {"platform": str(number % 2)}}) for number in range(1, 90)]
+        for events, age in ((full, 0), (full, 600), (full[:1], 0), (full[1::2] + full[:1], 0), (full[::2], 600)):
+            self.board(*events, age=age)
+            for view in server.DEPARTURE_VIEWS:
+                for split in ("below", "beside"):
+                    slide = self.departures_slide(view=view, split=split, sides=["W" * 40, ""])
+                    for portrait, (width, height) in ((False, (800, 480)), (True, (480, 800))):
+                        image = server.render(slide, [], [], portrait).crop((0, 0, width, height - 18))
+                        left, _, right, bottom = server.ImageOps.invert(image.convert("L")).getbbox()
+                        self.assertTrue(left >= 14 and right <= width - 14 and bottom <= height - 20,
+                                        (view, split, portrait, left, right, bottom))
 
     def test_every_departures_slide_stays_on_the_screen(self):
         full = [ride(number, f"U{90 + number % 9}", "Sehr lange Richtung " * 4, late=number) for number in range(1, 90)]
