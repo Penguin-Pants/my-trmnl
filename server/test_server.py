@@ -354,7 +354,12 @@ class ServerTest(unittest.TestCase):
                         {"kind": "symbol", "text": "★★"}, {"kind": "symbol", "text": ""})),
                     self.weather_slide(view="x"), self.weather_slide(show=["x"]), self.weather_slide(show=["sun", "sun"]),
                     self.school_slide(cols=[]), self.school_slide(cols=["date", "date"]), self.school_slide(cols="date"),
-                    self.school_slide(gap="Huge"), self.school_slide(rows=3), {}, [], None, "x"):
+                    self.school_slide(gap="Huge"), self.school_slide(rows=3),
+                    self.school_slide(title="x" * 61), self.school_slide(title=None),
+                    *(self.school_slide(moves=moves) for moves in (
+                        None, {}, {"landscape": {}, "portrait": {"x": [0, 0]}}, {"landscape": {"1": [0, 801]}, "portrait": {}},
+                        {"landscape": {"1": [0]}, "portrait": {}}, {"landscape": {"1": [0.5, 0]}, "portrait": {}},
+                        {"landscape": {str(number): [0, 1] for number in range(1, 52)}, "portrait": {}})), {}, [], None, "x"):
             self.assertTrue(self.refused_save(slides=[bad]), bad)
         for bad in ([], [good, good], [self.weather_slide(1), self.weather_slide(2)],
                     [self.school_slide(1), self.school_slide(2)], [self.text_slide(n) for n in range(1, 62)]):
@@ -642,8 +647,8 @@ class ServerTest(unittest.TestCase):
                     for side in (False, True):
                         for cols in (["date", "days", "subject", "note"], ["kid", "subject", "date"], ["note"]):
                             look = TESTS_LOOK | {"style": style, "rows": rows, "gap": gap, "side": side, "cols": cols}
-                            placed, more, end = server.place_tests(data["kids"], data["tests"], look)
-                            shown = sorted(test["id"] for _, tests, _, _ in placed for test in tests)
+                            placed, more, end, _ = server.place_tests(data["kids"], data["tests"], look)
+                            shown = sorted(test["id"] for _, tests, *_ in placed for test in tests)
                             self.assertEqual(shown, list(range(1, 31 - more)), look)  # the soonest ones
                             self.assertLessEqual(end + (server.row_height(look) if more else 0), 460, look)
                             image = self.draw({"type": "tests", "look": look}, **data)
@@ -654,7 +659,7 @@ class ServerTest(unittest.TestCase):
         data = self.school_data(4, 2)
 
         def second(**look):
-            return server.place_tests(data["kids"], data["tests"], TESTS_LOOK | look)[0][1][2:]
+            return server.place_tests(data["kids"], data["tests"], TESTS_LOOK | look)[0][1][2:4]
 
         self.assertEqual([second(gap=gap)[1] - second(gap="None")[1] for gap in server.KID_GAPS], [0, 12, 24, 48])
         self.assertEqual([second(rows=rows)[1] - second(rows="Tight")[1] for rows in server.ROW_HEIGHTS], [0, 12, 32, 56])
@@ -664,6 +669,73 @@ class ServerTest(unittest.TestCase):
         columns = ["date", "subject", "days", "note"]
         self.assertEqual(server.column_widths([130, 300, 110, 500], columns, 768), [130, 264, 110, 264])
         self.assertEqual(sum(server.column_widths([300, 60, 300, 60], columns, 376)), 376)
+
+    def move(self, portrait=False, **moves):
+        moves = {key.strip("_"): place for key, place in moves.items()}
+        return {"landscape": {}, "portrait": {}} | {"portrait" if portrait else "landscape": moves}
+
+    def parts(self, data, portrait=False, **look):
+        """Left, top, width and height of every part, and the moves that count."""
+        answer = self.post("/preview", data | {"slide": self.school_slide(**look), "portrait": portrait})
+        return {key: (x - width / 2, y - height / 2, width, height)
+                for key, (x, y, width, height) in answer["boxes"].items()}, answer["moves"]
+
+    def test_title_pushes_the_tests_down(self):
+        data = self.school_data(4, 2)
+        for portrait in (False, True):
+            without, _ = self.parts(data, portrait)
+            for title in ("Upcoming Klassenarbeiten", "W" * 60):
+                boxes, _ = self.parts(data, portrait, title=title)
+                left, top, width, height = boxes["title"]
+                self.assertEqual((left, top, boxes["1"][1]), (16, 10, 10 + height + 8))
+                self.assertTrue(16 + width <= (464 if portrait else 784), title)
+                self.assertEqual(boxes["2"][1] - boxes["1"][1], without["2"][1] - without["1"][1])
+        self.assertNotIn("title", without)
+
+    def test_kids_move_alone_or_together(self):
+        data = self.school_data(4, 2)
+        for portrait in (False, True):
+            look = {"title": "Tests"}
+            before, _ = self.parts(data, portrait, **look)
+
+            def shift(**moves):
+                boxes, _ = self.parts(data, portrait, moves=self.move(portrait, **moves), **look)
+                return {key: (box[0] - before[key][0], box[1] - before[key][1]) for key, box in boxes.items()}
+
+            self.assertEqual(shift(all=[0, 30]), {"title": (0, 0), "1": (0, 30), "2": (0, 30)})
+            self.assertEqual(shift(_1=[0, 30]), {"title": (0, 0), "1": (0, 30), "2": (0, 0)})
+            self.assertEqual(shift(all=[5, 10], _2=[20, 30], title=[40, 2]), {"title": (40, 2), "1": (5, 10), "2": (25, 40)})
+        self.assertEqual(self.parts(data, False, moves=self.move(True, all=[0, 30])), self.parts(data))  # own places
+
+    def test_moved_parts_stay_on_the_slide(self):
+        data = self.school_data(30, 3, subject="W" * 40, note="W" * 80)
+        for portrait, width, height in ((False, 800, 480), (True, 480, 800)):
+            for far in ([800, 800], [-800, -800], [800, -800]):
+                for moves in ({"all": far}, {"_1": far}, {"_3": far}, {"title": far}, {"all": far, "_1": far, "_2": far}):
+                    for look in ({}, {"style": "table", "rows": "Extra wide"}, {"side": True}, {"cols": ["kid", "date"]}):
+                        look = {"title": "W" * 60, "moves": self.move(portrait, **moves)} | look
+                        boxes, _ = self.parts(data, portrait, **look)
+                        self.assertTrue(len(boxes) > 1, look)
+                        for left, top, wide, high in boxes.values():
+                            self.assertTrue(left >= 4 and top >= 4 and left + wide <= width - 16 and top + high <= height - 20,
+                                            (look, boxes))
+
+    def test_a_low_kid_loses_only_its_own_tests(self):
+        data = self.school_data(8, 2)
+        placed, more, *_ = server.place_tests(data["kids"], data["tests"], TESTS_LOOK | {"moves": self.move(_1=[0, 300])})
+        self.assertEqual([(key, len(tests)) for key, tests, *_ in placed], [(1, 2), (2, 4)])
+        self.assertEqual(more, 2)
+
+    def test_slide_from_before_the_title_still_works(self):
+        data = self.school_data(2)
+        self.save(slides=[self.school_slide()], **data)
+        new = server.render(self.school_slide(), **data).tobytes()[:46000]
+        slide = self.school_slide()
+        slide["look"] = {key: value for key, value in slide["look"].items() if key not in ("title", "moves")}
+        with closing(server.connect()) as db, db:
+            server.write_slides(db, [slide])
+        self.assertEqual(server.render(slide, **data).tobytes()[:46000], new)
+        self.assertEqual(self.save()["slides"], [self.school_slide()])
 
     # ---- portrait
 
