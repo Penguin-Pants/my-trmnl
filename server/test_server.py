@@ -287,6 +287,26 @@ class ServerTest(unittest.TestCase):
             self.refused_save(quiet=quiet | bad)
         self.assertEqual(server.document()["quiet"], quiet)
 
+    @unittest.skipUnless(hasattr(time, "tzset"), "Windows cannot change the time zone of a program")
+    def test_summer_time_does_not_change_the_interval(self):
+        def restore():
+            os.environ.pop("TZ") if old is None else os.environ.update(TZ=old)
+            time.tzset()
+        old = os.environ.get("TZ")
+        self.addCleanup(restore)
+        os.environ["TZ"] = "CET-1CEST,M3.5.0,M10.5.0/3"  # Germany
+        time.tzset()
+
+        def seconds(now, on, minutes=120, fold=0, end="06:00"):
+            doc = {"minutes": minutes, "quiet": {"on": on, "from": "23:00", "to": end}}
+            return server.sleep_seconds(doc, datetime.fromisoformat(now).replace(fold=fold))
+        for now, fold in (("2027-03-28T01:30", 0), ("2027-10-31T01:30", 0), ("2027-10-31T02:30", 1)):
+            self.assertEqual(seconds(now, False, fold=fold), 7200)
+        self.assertEqual(seconds("2027-03-27T22:00", True), 7 * 3600)  # one hour shorter
+        self.assertEqual(seconds("2027-10-30T22:00", True), 9 * 3600)
+        self.assertEqual(seconds("2027-10-31T02:10", True, 5, fold=1, end="02:30"), 20 * 60)
+        self.assertEqual(seconds("2027-10-30T06:00", True, 1440), 24 * 3600)
+
     def test_moved_hidden_and_deleted_slides_do_not_break_the_order(self):
         one, two, three = (self.text_slide(number) for number in (1, 2, 3))
         self.save(slides=[one, two, three])

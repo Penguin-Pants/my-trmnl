@@ -1140,20 +1140,24 @@ def to_png(image):
 
 def sleep_seconds(doc, now):
     """How long the device sleeps. An update that would fall in the sleep period moves to its end."""
-    wake, quiet = now + timedelta(minutes=doc["minutes"]), doc["quiet"]
+    # real seconds, because a night can have a change to or from summer time
+    seconds, quiet, day = doc["minutes"] * 60, doc["quiet"], 24 * 60 * 60
+    wake = datetime.fromtimestamp(now.timestamp() + seconds)
     clock = wake.strftime("%H:%M")
     if quiet["from"] < quiet["to"]:
         asleep = quiet["from"] <= clock < quiet["to"]
     else:  # over midnight
         asleep = clock >= quiet["from"] or clock < quiet["to"]
-    if quiet["on"] and asleep:
-        hour, minute = map(int, quiet["to"].split(":"))
-        end = wake.replace(hour=hour, minute=minute, second=0, microsecond=0)
-        wake = end if end > wake else end + timedelta(days=1)
-        if wake - now > timedelta(days=1):  # longer than the device can sleep: the end of this night, not the next
-            wake -= timedelta(days=1)
-    # timestamps, because a night can have a change to or from summer time
-    return math.ceil(wake.timestamp() - now.timestamp())
+    if not quiet["on"] or not asleep:
+        return seconds
+    hour, minute = map(int, quiet["to"].split(":"))
+    end = wake.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    if end <= wake:
+        end += timedelta(days=1)
+    seconds = math.ceil(end.timestamp() - now.timestamp())
+    if seconds > day:  # longer than the device can sleep: the end of this night, not the next
+        seconds = math.ceil((end - timedelta(days=1)).timestamp() - now.timestamp())
+    return seconds if seconds > 0 else day
 
 
 def remember_device(headers):
