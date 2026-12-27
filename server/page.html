@@ -40,7 +40,7 @@ nav{background:var(--pane);border-right:1px solid var(--line);display:flex;flex-
 #strip li{display:grid;grid-template-columns:22px minmax(0,1fr);padding:5px 0;font-size:14px;border-block:3px solid transparent}
 #strip li.over{border-top-color:var(--act)}
 #strip li.under{border-bottom-color:var(--act)}
-#strip button{padding:3px;min-height:0;border:3px solid transparent;border-radius:6px;background:none;text-align:left;display:block}
+#strip button{width:100%;padding:3px;min-height:0;border:3px solid transparent;border-radius:6px;background:none;text-align:left;display:block}
 #strip button[aria-current=true]{border-color:var(--act)}
 #strip img{width:100%;aspect-ratio:5/3;display:block;background:#fff;border:1px solid var(--line)}
 #strip .off img{opacity:.3}
@@ -167,6 +167,8 @@ const VIEWS = { full: "Today and next days", hours: "Hour by hour", simple: "Big
 const FACTS = { feels: "Feels like", rain: "Chance of rain", wind: "Wind", sun: "Sunrise and sunset" };
 const TESTS_LOOK = { style: "list", gap: "Medium", rows: "Normal", side: false, cols: ["date", "days", "subject", "note"] };
 const WEATHER_LOOK = { view: "full", show: Object.keys(FACTS) };
+const BOARDS = { rows: "One row per direction", list: "One list by time" };
+const DEPARTURES_LOOK = { view: "rows", stop: null, lines: [] };
 const RATES = { 15: "15 minutes", 30: "30 minutes", 60: "1 hour", 120: "2 hours", 240: "4 hours", 720: "12 hours", 1440: "1 day" };
 const WIDTH = 800, HEIGHT = 480;
 
@@ -185,8 +187,8 @@ let doc;            // what the server stores: version, minutes, kids, tests, sl
 let info;           // what only the server changes: next, city, place, seen, battery, low
 let photos = {};    // number -> [width, height]
 let selected = 0, item = null, panel = "", tab = "list", editing = null;
-let lastKid = 0, lastDate = inDays(7), undoList = [], drag = null, typing = null, uploadTarget = "new";
-const shots = {};   // slide number -> { key, png, boxes }: pictures from the server
+let lastKid = 0, lastDate = inDays(7), undoList = [], drag = null, typing = null, uploadTarget = "new", found = [];
+const shots = {};   // slide number -> { key, png, boxes, stop, directions }: pictures from the server
 
 let lastId = 0;
 const newId = () => lastId = Math.max(lastId + 1, Date.now() * 1000 + Math.floor(Math.random() * 1000));
@@ -196,6 +198,7 @@ const upcoming = () => doc.tests.filter(test => test.date >= inDays(0)).sort((a,
 const visible = entry => !entry.hidden && !(entry.type === "tests" && !upcoming().length);
 const lastVisible = entry => !entry.hidden && doc.slides.filter(other => !other.hidden).length < 2;
 const nameOf = entry => entry.type === "tests" ? "School tests" : entry.type === "weather" ? "Weather"
+  : entry.type === "departures" ? entry.look.stop?.name || "U-Bahn"
   : entry.photo ? "Photo" : entry.items.find(part => part.kind === "text" && part.text.trim())?.text || (entry.items.length ? "Symbols" : "Blank");
 
 // ---- talking to the server
@@ -287,7 +290,8 @@ function replace(data) {
 // Ask the server for the picture of a slide, one at a time. The selected slide goes first,
 // and while you drag or type only the newest state is drawn.
 const keyOf = entry => JSON.stringify([entry.type, entry.photo, entry.crop, entry.items, entry.look,
-  entry.type === "tests" && [doc.kids, doc.tests, inDays(0)], entry.type === "weather" && [info.place, info.fetched]]);
+  entry.type === "tests" && [doc.kids, doc.tests, inDays(0)], entry.type === "weather" && [info.place, info.fetched],
+  entry.type === "departures" && Math.floor(Date.now() / 3e5)]);  // new departures every 5 minutes
 let drawing = false;
 async function drawPictures() {
   if (drawing) return;
@@ -298,7 +302,10 @@ async function drawPictures() {
     const key = keyOf(entry), old = shots[entry.id];
     try {
       const data = await send("/preview", JSON.stringify({ slide: entry, kids: doc.kids, tests: doc.tests }));
-      shots[entry.id] = { key, png: "data:image/png;base64," + data.png, boxes: data.boxes };
+      shots[entry.id] = { key, png: "data:image/png;base64," + data.png, boxes: data.boxes, stop: entry.look?.stop?.id, directions: data.directions };
+      // a new stop: its directions are known now. Never while a field is in use.
+      if (entry.type === "departures" && entry.id === slide().id && JSON.stringify([old?.stop, old?.directions]) !== JSON.stringify([shots[entry.id].stop, data.directions])
+        && !$("side").contains(document.activeElement)) side();
     } catch (error) {
       if (error.offline) { status(error.message, true); setTimeout(drawPictures, 5000); break; }
       shots[entry.id] = { ...old, key };  // refused: keep the last good picture, save() shows the reason
@@ -368,6 +375,7 @@ function addItem(part) {
 function pick(id) {
   selected = id;
   item = editing = typing = null;
+  found = [];
   panel = "";
   render();
   document.querySelector(`#strip [data-id="${id}"]`)?.scrollIntoView({ block: "nearest", inline: "nearest" });
@@ -413,7 +421,7 @@ function bars() {
     + button("undo", "Undo", off(!undoList.length));
   $("acts").innerHTML = button("earlier", "Move earlier", off(!place))
     + button("later", "Move later", off(place === doc.slides.length - 1))
-    + (free ? button("duplicate", "Duplicate") : "")
+    + (free || entry.type === "departures" ? button("duplicate", "Duplicate") : "")
     + button("hide", entry.hidden ? "Show" : "Hide", off(lastVisible(entry)))
     + button("remove", "Delete", `class="bad" ${off(doc.slides.length < 2 || lastVisible(entry))}`);
 }
@@ -505,6 +513,34 @@ function weatherPanel(look) {
     Location data based on <a href="https://www.geonames.org">GeoNames</a>.</p>`;
 }
 
+// every direction that the stop has now, and those that were changed before
+function directionsOf(entry) {
+  const own = entry.look.lines, shot = shots[entry.id], known = shot?.stop === entry.look.stop?.id ? shot?.directions || [] : [];
+  const all = own.map(line => [line.line, line.to]);
+  for (const [line, to] of known) if (!own.some(other => other.line === line && other.to === to)) all.push([line, to]);
+  return all.sort((a, b) => a[0].localeCompare(b[0], "de", { numeric: true }) || a[1].localeCompare(b[1], "de"))
+    .map(([line, to]) => own.find(other => other.line === line && other.to === to) || { line, to, text: "", show: true });
+}
+
+function setLine(data, values) {
+  const lines = slide().look.lines, old = lines.find(other => other.line === data.line && other.to === data.to);
+  if (old) Object.assign(old, values);
+  else lines.push({ line: data.line, to: data.to, text: "", show: true, ...values });
+}
+
+function departuresPanel(entry) {
+  const look = entry.look, names = directionsOf(entry);
+  return `<h2>U-Bahn departures</h2><div class="gap">${group("Style", choice("view", Object.entries(BOARDS), look.view))}</div>
+    <form data-form="stop"><label>${look.stop ? "Change the stop" : "Find your stop"}<input name="name" maxlength="80" required autocomplete="off"></label><button class="main">Search</button></form>
+    ${found.map((stop, place) => `<div class="row"><button class="open" data-act="stop" data-value="${place}">${esc(stop.name)}</button></div>`).join("")}`
+    + (look.stop ? `<h3>${esc(look.stop.name)}</h3>` + (names.length ? `<p class="soft">Untick a direction to leave it out. Type your own text to replace the VVS text.</p>${names.map(name => {
+      const data = `data-line="${esc(name.line)}" data-to="${esc(name.to)}"`;
+      return `<div class="gap"><label class="pick"><input type="checkbox" data-direction ${data} ${name.show ? "checked" : ""}>${esc(name.line)} ${esc(name.to)}</label>
+      <input data-own ${data} maxlength="60" autocomplete="off" aria-label="Your text for ${esc(name.line)} ${esc(name.to)}" placeholder="${esc(name.to)}" value="${esc(name.text)}"></div>`; }).join("")}`
+      : '<p class="soft">No U-Bahn directions yet. VVS may not have answered, or the stop has no U-Bahn now.</p>') : "")
+    + '<p class="soft">Departure times from <a href="https://www.vvs.de/">VVS</a>. Without a guarantee.</p>';
+}
+
 function freePanel(entry) {
   const part = chosen();
   let content = "";
@@ -522,6 +558,7 @@ function freePanel(entry) {
 function side() {
   const entry = slide(), open = [...$("side").querySelectorAll("details[open]")].map(element => element.id);
   $("side").innerHTML = entry.type === "weather" ? weatherPanel(entry.look)
+    : entry.type === "departures" ? departuresPanel(entry)
     : entry.type === "free" ? freePanel(entry) : tab === "look" ? layoutPanel(entry.look) : testsPanel();
   for (const id of open) if ($(id)) $(id).open = true;
 }
@@ -555,7 +592,8 @@ function menu(show) {
   $("menu").innerHTML = entry("newBlank", "Blank slide", "Add text, symbols or a photo")
     + entry("newPhotos", "Photos", "Choose one or several. Each gets a slide.")
     + entry("newWeather", "Weather", "Forecast for your city", "weather")
-    + entry("newTests", "School tests", "List of upcoming tests", "tests");
+    + entry("newTests", "School tests", "List of upcoming tests", "tests")
+    + entry("newDepartures", "U-Bahn departures", "Next trains from your stop in Stuttgart");
 }
 
 // ---- photos
@@ -630,6 +668,12 @@ const actions = {
   newPhotos: () => choosePhotos("new"),
   newWeather: () => insert([{ id: newId(), type: "weather", hidden: false, look: copy(WEATHER_LOOK) }]),
   newTests: () => insert([{ id: newId(), type: "tests", hidden: false, look: copy(TESTS_LOOK) }]),
+  newDepartures: () => insert([{ id: newId(), type: "departures", hidden: false, look: copy(DEPARTURES_LOOK) }]),
+  stop: element => {
+    const { id, short } = found[Number(element.dataset.value)], old = slide().look;
+    found = [];
+    setLook({ stop: { id, name: short }, lines: old.stop?.id === id ? old.lines : [] });
+  },
 };
 // on a phone the panel is below the slide
 const reveal = () => { if (innerWidth <= 1180) $("side").scrollIntoView({ block: "end" }); };
@@ -647,6 +691,19 @@ const forms = {
     if (!id) $("subject").focus();
   },
   kid: values => { if (values.name.trim()) change(() => doc.kids.push({ id: newId(), name: values.name.trim() })); },
+  stop: async values => {
+    const on = slide().id;
+    toast("Searching for the stop");
+    try {
+      const data = await send("/stops", JSON.stringify({ name: values.name }));
+      if (slide().id !== on) return;
+      found = data.stops;
+      toast("");
+      side();
+    } catch (error) {
+      toast(error.message);
+    }
+  },
   city: async values => {
     toast("Looking up the city");
     try {
@@ -678,10 +735,11 @@ $("minutes").onchange = event => change(() => doc.minutes = Number(event.target.
 
 // typing and the crop slider: one Undo step each, and the panel stays as it is
 $("side").addEventListener("input", event => {
-  const field = event.target.id;
-  if (field !== "words" && field !== "crop") return;
+  const own = "own" in event.target.dataset, field = own ? `own ${event.target.dataset.line} ${event.target.dataset.to}` : event.target.id;
+  if (!own && field !== "words" && field !== "crop") return;
   if (typing !== field + item) { remember(); typing = field + item; bars(); }
-  if (field === "words") chosen().text = event.target.value;
+  if (own) setLine(event.target.dataset, { text: event.target.value });
+  else if (field === "words") chosen().text = event.target.value;
   else slide().crop = Number(event.target.value);
   changed();
   drawPictures();
@@ -689,6 +747,7 @@ $("side").addEventListener("input", event => {
 $("side").addEventListener("change", event => {
   typing = null;
   const { column, fact } = event.target.dataset, look = slide().look;
+  if ("direction" in event.target.dataset) change(() => setLine(event.target.dataset, { show: event.target.checked }));
   if (column) setLook({ cols: !event.target.checked ? look.cols.filter(name => name !== column) : column === "kid" ? [column, ...look.cols] : [...look.cols, column] });
   if (fact) setLook({ show: Object.keys(FACTS).filter(name => name === fact ? event.target.checked : look.show.includes(name)) });
 });
