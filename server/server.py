@@ -22,6 +22,7 @@ PORT = 8080
 DB_PATH = os.environ.get("DB_PATH", "/data/trmnl.db")
 PAGE = Path(__file__).with_name("page.html").read_bytes()
 DEFAULTS = {"message": "Write a message on the web page.", "size": "medium", "minutes": "60",
+            "quiet": "0", "quiet_from": "23:00", "quiet_to": "06:00",  # no updates between these times
             "battery": "", "seen": "",
             # the old page kept its screens in these; now only migrate() reads them
             "text_on": "1", "text_pos": "1", "picture_on": "1", "picture_pos": "2",
@@ -63,7 +64,7 @@ WEATHER_CODES = {  # WMO codes, from the Open-Meteo documentation
     80: "Light showers", 81: "Showers", 82: "Heavy showers", 85: "Snow showers", 86: "Snow showers",
     95: "Thunderstorm", 96: "Thunderstorm, hail", 97: "Heavy thunderstorm", 99: "Thunderstorm, hail"}
 weather_wanted = threading.Event()  # set after a save, so a new weather slide does not wait
-board_lock = threading.Lock()
+board_locks = {}  # stop -> lock, so one slow stop does not hold up the others
 board_tried = {}  # stop -> time of the last failure
 weather_lock = threading.Lock()  # so an old city's forecast cannot overwrite a new one
 SIZES = {"small": 32, "medium": 48, "large": 80, "huge": 130}
@@ -158,6 +159,7 @@ def document():
         tests = [dict(zip(fields, row))
                  for row in db.execute("SELECT id, kid, subject, date, note FROM tests ORDER BY date, id")]
         return {"version": int(settings["version"]), "minutes": int(settings["minutes"]),
+                "quiet": {"on": settings["quiet"] == "1", "from": settings["quiet_from"], "to": settings["quiet_to"]},
                 "kids": kids, "tests": tests, "slides": read_slides(db)}
 
 
@@ -263,6 +265,15 @@ def check_slide(data, photos):
                              "cols": columns}}
 
 
+def check_quiet(data):
+    for clock in (data["from"], data["to"]):
+        if not isinstance(clock, str) or not re.fullmatch(r"([01][0-9]|2[0-3]):[0-5][0-9]", clock):
+            raise Refused("A sleep time is not valid.")
+    if data["from"] == data["to"]:
+        raise Refused("The sleep period must start and end at different times.")
+    return {"quiet": "1" if data["on"] is True else "0", "quiet_from": data["from"], "quiet_to": data["to"]}
+
+
 def check_school(data):
     kids = unique([{"id": whole(kid["id"], 1, MAX_ID), "name": clean(kid["name"], 30, "The name")}
                    for kid in data["kids"]])
@@ -304,7 +315,7 @@ def save(data):
         version = int(db.execute("SELECT value FROM settings WHERE key = 'version'").fetchone()[0])
         if whole(data["version"], 0, MAX_ID) != version:
             return None
-        minutes = whole(data["minutes"], 1, 1440)
+        minutes, quiet = whole(data["minutes"], 1, 1440), check_quiet(data["quiet"])
         kids, tests = check_school(data)
         slides = check_slides(data, picture_numbers(db))
         for number in used_pictures(read_slides(db)) - used_pictures(slides):
@@ -317,7 +328,7 @@ def save(data):
                        " VALUES (:id, :kid, :subject, :date, :note)", tests)
         write_slides(db, slides)
         db.executemany("INSERT OR REPLACE INTO settings VALUES (?, ?)",
-                       [("minutes", str(minutes)), ("version", str(version + 1))])
+                       [("minutes", str(minutes)), ("version", str(version + 1)), *quiet.items()])
     weather_wanted.set()
     return version + 1
 
@@ -577,7 +588,7 @@ def stored_board(stop):
 
 def refresh_board(stop, age=VVS_FRESH):
     """Ask VVS for the departures if the stored ones are older than "age". On failure the old ones stay."""
-    with board_lock:
+    with board_locks.setdefault(stop, threading.Lock()):
         if time.time() - stored_board(stop)[0] < age or time.time() - board_tried.get(stop, 0) < VVS_PAUSE:
             return
         query = urlencode({
@@ -1127,6 +1138,28 @@ def to_png(image):
     return out.getvalue()
 
 
+def sleep_seconds(doc, now):
+    """How long the device sleeps. An update that would fall in the sleep period moves to its end."""
+    # real seconds, because a night can have a change to or from summer time
+    seconds, quiet, day = doc["minutes"] * 60, doc["quiet"], 24 * 60 * 60
+    wake = datetime.fromtimestamp(now.timestamp() + seconds)
+    clock = wake.strftime("%H:%M")
+    if quiet["from"] < quiet["to"]:
+        asleep = quiet["from"] <= clock < quiet["to"]
+    else:  # over midnight
+        asleep = clock >= quiet["from"] or clock < quiet["to"]
+    if not quiet["on"] or not asleep:
+        return seconds
+    hour, minute = map(int, quiet["to"].split(":"))
+    end = wake.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    if end <= wake:
+        end += timedelta(days=1)
+    seconds = math.ceil(end.timestamp() - now.timestamp())
+    if seconds > day:  # longer than the device can sleep: the end of this night, not the next
+        seconds = math.ceil((end - timedelta(days=1)).timestamp() - now.timestamp())
+    return seconds if seconds > 0 else day
+
+
 def remember_device(headers):
     """Keep only valid values, so a bad or manual request changes nothing."""
     try:
@@ -1182,7 +1215,7 @@ class Handler(BaseHTTPRequestHandler):
             doc = document()
             # tobytes() is already the panel format: MSB first, 1 = white
             self.reply("application/octet-stream", render(slide, doc["kids"], doc["tests"]).tobytes(),
-                       {"X-Sleep-Seconds": str(doc["minutes"] * 60)})
+                       {"X-Sleep-Seconds": str(sleep_seconds(doc, datetime.now()))})
         else:
             self.send_error(404)
 

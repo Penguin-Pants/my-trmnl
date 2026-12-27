@@ -259,6 +259,54 @@ class ServerTest(unittest.TestCase):
         self.save(minutes=45)
         self.assertEqual(self.fetch("/image.raw")[0]["X-Sleep-Seconds"], "2700")
 
+    def test_sleep_period_moves_the_next_update(self):
+        def seconds(now, minutes=60, on=True, start="23:00", end="06:00"):
+            doc = {"minutes": minutes, "quiet": {"on": on, "from": start, "to": end}}
+            return server.sleep_seconds(doc, datetime.fromisoformat(f"2027-01-04T{now}"))
+        hour = 3600
+        self.assertEqual(seconds("21:59:59"), hour)  # wakes just before the period
+        self.assertEqual(seconds("22:00:00"), 8 * hour)
+        self.assertEqual(seconds("22:30:00"), 7.5 * hour)
+        self.assertEqual(seconds("02:00:00"), 4 * hour)  # the button woke it at night
+        self.assertEqual(seconds("05:30:00"), hour)
+        self.assertEqual(seconds("05:00:00"), hour)
+        self.assertEqual(seconds("22:30:00", on=False), hour)
+        self.assertEqual(seconds("12:50:00", 15, start="13:00", end="14:30"), 100 * 60)  # by day
+        self.assertEqual(seconds("14:20:00", 15, start="13:00", end="14:30"), 15 * 60)
+        self.assertEqual(seconds("22:00:00", 1440), 24 * hour)
+        self.assertEqual(seconds("23:30:00", 1440), 6.5 * hour)  # the device cannot sleep longer than a day
+        self.save(minutes=7)
+        self.assertEqual(self.fetch("/image.raw")[0]["X-Sleep-Seconds"], "420")
+        quiet = {"on": True, "from": "00:00", "to": "23:59"}
+        self.assertEqual(self.save(quiet=quiet)["quiet"], quiet)
+        now = datetime.now()
+        left = (now.replace(hour=23, minute=59, second=0, microsecond=0) - now).total_seconds()
+        if left > 480:
+            self.assertAlmostEqual(int(self.fetch("/image.raw")[0]["X-Sleep-Seconds"]), left, delta=5)
+        for bad in ({"from": "24:00"}, {"to": "6:00"}, {"to": None}, {"from": "23:59"}):
+            self.refused_save(quiet=quiet | bad)
+        self.assertEqual(server.document()["quiet"], quiet)
+
+    @unittest.skipUnless(hasattr(time, "tzset"), "Windows cannot change the time zone of a program")
+    def test_summer_time_does_not_change_the_interval(self):
+        def restore():
+            os.environ.pop("TZ") if old is None else os.environ.update(TZ=old)
+            time.tzset()
+        old = os.environ.get("TZ")
+        self.addCleanup(restore)
+        os.environ["TZ"] = "CET-1CEST,M3.5.0,M10.5.0/3"  # Germany
+        time.tzset()
+
+        def seconds(now, on, minutes=120, fold=0, end="06:00"):
+            doc = {"minutes": minutes, "quiet": {"on": on, "from": "23:00", "to": end}}
+            return server.sleep_seconds(doc, datetime.fromisoformat(now).replace(fold=fold))
+        for now, fold in (("2027-03-28T01:30", 0), ("2027-10-31T01:30", 0), ("2027-10-31T02:30", 1)):
+            self.assertEqual(seconds(now, False, fold=fold), 7200)
+        self.assertEqual(seconds("2027-03-27T22:00", True), 7 * 3600)  # one hour shorter
+        self.assertEqual(seconds("2027-10-30T22:00", True), 9 * 3600)
+        self.assertEqual(seconds("2027-10-31T02:10", True, 5, fold=1, end="02:30"), 20 * 60)
+        self.assertEqual(seconds("2027-10-30T06:00", True, 1440), 24 * 3600)
+
     def test_moved_hidden_and_deleted_slides_do_not_break_the_order(self):
         one, two, three = (self.text_slide(number) for number in (1, 2, 3))
         self.save(slides=[one, two, three])
@@ -670,8 +718,11 @@ class ServerTest(unittest.TestCase):
             start = time.time()
             server.get_ready(self.departures_slide())
         self.assertLess(time.time() - start, 2)
+        self.web.side_effect = fake_fetch
+        server.refresh_board("de:00000:2")  # another stop does not wait for the slow one
+        self.assertGreater(server.stored_board("de:00000:2")[0], 0)
         done.set()
-        with server.board_lock:
+        with server.board_locks[STOP["id"]]:
             pass  # the late answer is stored before the database goes away
 
     def test_only_running_u_bahns_are_kept(self):
