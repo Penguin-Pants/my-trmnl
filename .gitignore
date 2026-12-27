@@ -43,3 +43,9 @@ test-results/
 .cache/
 *.tmp
 *.log
+
+# TRMNL: build output, flash backups (they hold Wi-Fi passwords and device keys), secrets and family data
+.pio/
+*.bin
+secrets.h*
+data/

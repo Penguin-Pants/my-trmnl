@@ -1,0 +1,15 @@
+services:
+  trmnl:
+    build:
+      context: .
+      network: host  # the server cannot resolve names on Docker's build network
+    ports:
+      - "8080:8080"  # LAN only: do not forward this port on the router
+    volumes:
+      - data:/data  # settings survive rebuilds; "down -v" deletes them
+    environment:
+      TZ: Europe/Berlin
+    restart: unless-stopped
+
+volumes:
+  data:
