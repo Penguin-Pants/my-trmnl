@@ -46,7 +46,9 @@ WEATHER_VIEWS = ("full", "hours", "simple")
 WEATHER_FACTS = ("feels", "rain", "wind", "sun")
 WEATHER_LOOK = {"view": "full", "show": list(WEATHER_FACTS)}
 DEPARTURE_VIEWS = ("rows", "list")
-DEPARTURES_LOOK = {"view": "rows", "stop": None, "lines": []}
+DEPARTURE_SPLITS = ("", "below", "beside")
+DEPARTURES_LOOK = {"view": "rows", "stop": None, "lines": [], "split": "",
+                   "sides": ["Towards Hauptbahnhof", "Away from Hauptbahnhof"]}
 VVS = "https://www3.vvs.de/mngvvs/"  # the VVS timetable service, no key needed
 VVS_FRESH = 60  # a newer answer is not asked for again
 VVS_PAUSE = 20  # after a failure
@@ -96,6 +98,7 @@ def connect():
                " subject TEXT, date TEXT, note TEXT)")
     db.execute("CREATE TABLE IF NOT EXISTS slides (id INTEGER PRIMARY KEY, place INTEGER, data TEXT)")
     db.execute("CREATE TABLE IF NOT EXISTS boards (stop TEXT PRIMARY KEY, fetched REAL, data TEXT)")
+    db.execute("CREATE TABLE IF NOT EXISTS tracks (stop TEXT PRIMARY KEY, first TEXT)")  # the track on side 1
     if not db.execute("SELECT 1 FROM settings WHERE key = 'version'").fetchone():
         migrate(db)
     return db
@@ -228,17 +231,23 @@ def check_item(data, screen):
 
 
 def check_departures(look):
+    look = DEPARTURES_LOOK | look  # a slide from before the split has no "split" and "sides"
+    if not isinstance(look["sides"], list) or len(look["sides"]) != 2:
+        raise Refused("The track needs two sides. Reload the page.")
     stop = look["stop"]
     if stop is not None:
         stop = {"id": check_stop(stop["id"]), "name": clean(stop["name"], 100, "The stop name")}
     if not isinstance(look["lines"], list) or len(look["lines"]) > MAX_DIRECTIONS:
         raise Refused("There are too many directions.")
     lines = [{"line": clean(entry["line"], 10, "The line"), "to": clean(entry["to"], 100, "The direction"),
-              "text": clean(entry["text"], 60, "The direction text", empty=True), "show": entry["show"] is True}
+              "text": clean(entry["text"], 60, "The direction text", empty=True), "show": entry["show"] is True,
+              "side": whole(entry.get("side", 0), 0, 2)}  # 0: the side that the track of the train tells
              for entry in look["lines"]]
     if len({(entry["line"], entry["to"]) for entry in lines}) != len(lines):
         raise Refused("The page sent the same direction twice. Reload the page.")
-    return {"view": one_of(look["view"], DEPARTURE_VIEWS), "stop": stop, "lines": lines}
+    return {"view": one_of(look["view"], DEPARTURE_VIEWS), "stop": stop, "lines": lines,
+            "split": one_of(look["split"], DEPARTURE_SPLITS),
+            "sides": [clean(name, 40, "The heading", empty=True) for name in look["sides"]]}
 
 
 def check_stop(number):
@@ -571,7 +580,7 @@ def find_stops(data):
 
 
 def parse_departures(data):
-    """[planned time, expected time, line, direction] of each U-Bahn. Raises if the answer has another shape."""
+    """[planned time, expected time, line, direction, track] of each U-Bahn. Raises if the answer has another shape."""
     events = data.get("stopEvents")
     if events is None:
         if any(message.get("type") == "error" for message in data.get("systemMessages") or []):
@@ -592,7 +601,9 @@ def parse_departures(data):
         if line and to and not cancelled:
             planned = seconds(event["departureTimePlanned"])
             expected = event.get("departureTimeEstimated")
-            departures.append([planned, seconds(expected) if expected else planned, line[0], to])
+            place = event.get("location") or {}
+            track = (place.get("properties") or {}).get("platform") or place.get("disassembledName") or ""
+            departures.append([planned, seconds(expected) if expected else planned, line[0], to, str(track)[:40]])
     return sorted(departures, key=lambda departure: departure[1])
 
 
@@ -600,7 +611,9 @@ def stored_board(stop):
     """(time of the answer, departures). The time is 0 if VVS never answered for this stop."""
     with closing(connect()) as db:
         row = db.execute("SELECT fetched, data FROM boards WHERE stop = ?", (stop,)).fetchone()
-    return (row[0], json.loads(row[1])) if row else (0, [])
+    if not row:
+        return 0, []
+    return row[0], [[*departure, ""][:5] for departure in json.loads(row[1])]  # older answers have no track
 
 
 def refresh_board(stop, age=VVS_FRESH):
@@ -621,6 +634,10 @@ def refresh_board(stop, age=VVS_FRESH):
             return
         with closing(connect()) as db, db:
             db.execute("INSERT OR REPLACE INTO boards VALUES (?, ?, ?)", (stop, time.time(), json.dumps(departures)))
+            tracks = {track for *_, track in departures if track}
+            if tracks:  # only once: a later answer can lack a track, and the headings must stay right
+                first = min(tracks, key=lambda track: (len(track), track))
+                db.execute("INSERT OR IGNORE INTO tracks VALUES (?, ?)", (stop, first))
 
 
 def stop_of(slide):
@@ -643,6 +660,7 @@ def refresh_boards():
         for stop, in db.execute("SELECT stop FROM boards WHERE fetched < ?", (time.time() - 3600,)).fetchall():
             if stop not in used:
                 db.execute("DELETE FROM boards WHERE stop = ?", (stop,))
+                db.execute("DELETE FROM tracks WHERE stop = ?", (stop,))
     for stop in {stop_of(slide) for slide in slides if stop_of(slide) and not slide["hidden"]}:
         refresh_board(stop, VVS_SPARE_AGE)
 
@@ -1052,9 +1070,24 @@ def line_order(line):
     return int(re.search(r"\d+", line)[0]), line
 
 
-def directions(departures):
-    """Every line and direction of the stop, for the page."""
-    return sorted({(line, to) for _, _, line, to in departures}, key=lambda pair: (line_order(pair[0]), pair[1]))
+def directions(departures, first):
+    """Every line and direction of the stop with its side of the track, for the page."""
+    sides = {}
+    for _, _, line, to, track in departures:
+        sides.setdefault((line, to), side_of(track, first))
+    return sorted(((line, to, side) for (line, to), side in sides.items()),
+                  key=lambda entry: (line_order(entry[0]), entry[1]))
+
+
+def first_track(stop):
+    with closing(connect()) as db:
+        row = db.execute("SELECT first FROM tracks WHERE stop = ?", (stop,)).fetchone()
+    return row[0] if row else ""
+
+
+def side_of(track, first):
+    """1 or 2. A train without a track is on side 1. The person can change it on the page."""
+    return 1 if track in ("", first) else 2
 
 
 def draw_departures(draw, look, screen):
@@ -1064,11 +1097,13 @@ def draw_departures(draw, look, screen):
         return
     fetched, departures = stored_board(look["stop"]["id"])
     now, own = time.time(), {(entry["line"], entry["to"]): entry for entry in look["lines"]}
-    coming = []
-    for planned, expected, line, to in departures:
+    split, first = look.get("split", ""), first_track(look["stop"]["id"])
+    sides = [[], []]
+    for planned, expected, line, to, track in departures:
         entry = own.get((line, to), {"show": True, "text": ""})
         if expected >= now - 30 and entry["show"]:
-            coming.append((planned, expected, line, entry["text"] or to))
+            side = (entry.get("side") or side_of(track, first)) if split else 1
+            sides[side - 1].append((planned, expected, line, entry["text"] or to))
 
     def clock(planned, expected):
         late = round((expected - planned) / 60)
@@ -1096,49 +1131,87 @@ def draw_departures(draw, look, screen):
     if fetched and now - fetched > VVS_LATE:
         remarks.append(datetime.fromtimestamp(fetched).strftime("as of %H:%M" if now - fetched < 12 * 3600
                                                                 else "as of %d.%m. %H:%M"))
-    if look["view"] == "rows":
+    if not any(sides):
+        header(remarks)
+        text = "No departures found" if fetched else "No answer from VVS"
+        draw.text((screen[0] // 2, 220), text, font=fitted(text, 40, screen[0] - 32), fill=0, anchor="mm")
+        return
+
+    def rows_of(coming):
+        """One row for each direction: ((line, text), its departures)."""
         groups = {}
         for planned, expected, line, text in coming:  # the same text for two directions puts them in one row
             groups.setdefault((line, text), []).append((planned, expected))
-        names = sorted(groups, key=lambda pair: (line_order(pair[0]), pair[1]))
-        most = (screen[1] - FOOTER - 64) // 66
-        if len(names) > most:
-            remarks.insert(0, f"+{len(names) - most} more directions")
-        start = header(remarks)
-        room = screen[1] - FOOTER - start
-        names = names[:most]
-        height = min(96, room // max(1, len(names)))
-        for number, (line, text) in enumerate(names):
-            top = start + number * height
-            if number:
-                draw.line((16, top, right - 1, top), fill=0)
-            badge(top + height // 4 + 2, 16, line)
-            write(96, top + height // 4 + 2, text, 28, right - 96)
-            for place, (planned, expected) in enumerate(groups[line, text][:3 if portrait else 6]):
-                x, y = 16 + place * 130, top + height * 3 // 4
-                time_text, late = clock(planned, expected)
-                write(x, y, time_text, 26, 90)
-                write(x + 80, y + 2, late, 18, 48)
-    else:
-        start = header(remarks)
-        for number, (planned, expected, line, text) in enumerate(coming[:(screen[1] - FOOTER - start) // 48]):
-            y = start + 24 + number * 48
-            if number:
-                draw.line((16, y - 24, right - 1, y - 24), fill=0)
+        return sorted(groups.items(), key=lambda row: (line_order(row[0][0]), row[0][1]))
+
+    def draw_row(left, width, top, height, row):
+        (line, text), times = row
+        badge(top + height // 4 + 2, left, line)
+        write(left + 80, top + height // 4 + 2, text, 28, width - 80)
+        for place, (planned, expected) in enumerate(times[:6 if width > 700 else 3]):
+            x, y = left + place * (130 if width > 400 else 124), top + height * 3 // 4
             time_text, late = clock(planned, expected)
-            if portrait:
-                write(16, y, time_text, 28, 84)
-                write(98, y + 2, late, 18, 42)
-                badge(y, 142, line)
-                write(218, y, text, 24, right - 218)
-                continue
-            write(16, y, time_text, 32, 100)
-            write(116, y + 2, late, 22, 52)
-            badge(y, 176, line)
-            write(258, y, text, 32, 526)
-    if not coming:
-        text = "No departures found" if fetched else "No answer from VVS"
-        draw.text((screen[0] // 2, 220), text, font=fitted(text, 40, screen[0] - 32), fill=0, anchor="mm")
+            write(x, y, time_text, 26, 90)
+            write(x + 80, y + 2, late, 18, 48)
+
+    def draw_departure(left, width, top, height, departure):
+        planned, expected, line, text = departure
+        y, (time_text, late) = top + height // 2, clock(planned, expected)
+        if width > 700:
+            write(left, y, time_text, 32, 100)
+            write(left + 100, y + 2, late, 22, 52)
+            badge(y, left + 160, line)
+            write(left + 242, y, text, 32, width - 242)
+            return
+        write(left, y, time_text, 28, 84)
+        write(left + 82, y + 2, late, 18, 42)
+        badge(y, left + 126, line)
+        size = next((size for size in (24, 22, 20, 18) if width_of(text, load_font(size)) <= width - 202), 18)
+        write(left + 202, y, text, size, width - 202)
+
+    rows = look["view"] == "rows"
+    draw_entry, least, most = (draw_row, 66, 96) if rows else (draw_departure, 48, 48)
+    sections = [rows_of(coming) if rows else coming for coming in (sides if split else sides[:1])]
+    beside, band = split == "beside" and not portrait, 34 if split else 0  # portrait has no room for two columns
+
+    def plan(start):
+        """(how many entries each section shows, height of one entry)"""
+        room, needs = screen[1] - FOOTER - start, [max(1, len(section)) for section in sections]
+        if beside or not split:
+            shown = [min(need, (room - band) // least) for need in needs]
+            return shown, min(most, (room - band) // max(shown))
+        fits = (room - 2 * band) // least
+        upper = min(needs[0], max(fits - needs[1], (fits + 1) // 2))
+        shown = [upper, min(needs[1], fits - upper)]
+        return shown, min(most, (room - 2 * band) // sum(shown))
+
+    def left_out(shown):
+        return sum(max(0, len(section) - count) for section, count in zip(sections, shown)) if rows else 0
+
+    shown, height = plan(64)
+    if portrait and (remarks or left_out(shown)):  # the header has two lines then
+        shown, height = plan(92)
+    if left_out(shown):
+        remarks.insert(0, f"+{left_out(shown)} more directions")
+    top, width = header(remarks), 376 if beside else right - 16
+    for number, (section, count) in enumerate(zip(sections, shown)):
+        left = 16 + 392 * number if beside else 16
+        y = top
+        if split:
+            draw.rectangle((left, y + 2, left + width - 1, y + band - 4), fill=0)
+            name = shortened(look["sides"][number], load_font(22), width - 16)
+            draw.text((left + 8, y + band // 2), name, font=load_font(22), fill=1, anchor="lm")
+            y += band
+        for place, entry in enumerate(section[:count]):
+            if place:
+                draw.line((left, y, left + width - 1, y), fill=0)
+            draw_entry(left, width, y, height, entry)
+            y += height
+        if not section:
+            write(left, y + height // 2, "No departures", 24, width)
+            y += height
+        if not beside:
+            top = y
 
 
 def ink(symbol, font):
@@ -1228,7 +1301,7 @@ def preview(data):
     slide = check_slide(data["slide"], photos, screen_size(portrait))
     get_ready(slide)
     return {"png": base64.b64encode(to_png(render(slide, kids, tests, portrait))).decode(),
-            "directions": directions(stored_board(stop_of(slide))[1]) if stop_of(slide) else [],
+            "directions": directions(stored_board(stop_of(slide))[1], first_track(stop_of(slide))) if stop_of(slide) else [],
             "boxes": {item["id"]: item_box(item, screen_size(portrait)) for item in slide.get("items", [])}}
 
 
