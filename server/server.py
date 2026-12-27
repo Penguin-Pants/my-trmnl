@@ -98,6 +98,7 @@ def connect():
                " subject TEXT, date TEXT, note TEXT)")
     db.execute("CREATE TABLE IF NOT EXISTS slides (id INTEGER PRIMARY KEY, place INTEGER, data TEXT)")
     db.execute("CREATE TABLE IF NOT EXISTS boards (stop TEXT PRIMARY KEY, fetched REAL, data TEXT)")
+    db.execute("CREATE TABLE IF NOT EXISTS tracks (stop TEXT PRIMARY KEY, first TEXT)")  # the track on side 1
     if not db.execute("SELECT 1 FROM settings WHERE key = 'version'").fetchone():
         migrate(db)
     return db
@@ -633,6 +634,10 @@ def refresh_board(stop, age=VVS_FRESH):
             return
         with closing(connect()) as db, db:
             db.execute("INSERT OR REPLACE INTO boards VALUES (?, ?, ?)", (stop, time.time(), json.dumps(departures)))
+            tracks = {track for *_, track in departures if track}
+            if tracks:  # only once: a later answer can lack a track, and the headings must stay right
+                first = min(tracks, key=lambda track: (len(track), track))
+                db.execute("INSERT OR IGNORE INTO tracks VALUES (?, ?)", (stop, first))
 
 
 def stop_of(slide):
@@ -655,6 +660,7 @@ def refresh_boards():
         for stop, in db.execute("SELECT stop FROM boards WHERE fetched < ?", (time.time() - 3600,)).fetchall():
             if stop not in used:
                 db.execute("DELETE FROM boards WHERE stop = ?", (stop,))
+                db.execute("DELETE FROM tracks WHERE stop = ?", (stop,))
     for stop in {stop_of(slide) for slide in slides if stop_of(slide) and not slide["hidden"]}:
         refresh_board(stop, VVS_SPARE_AGE)
 
@@ -1064,9 +1070,8 @@ def line_order(line):
     return int(re.search(r"\d+", line)[0]), line
 
 
-def directions(departures):
+def directions(departures, first):
     """Every line and direction of the stop with its side of the track, for the page."""
-    first = first_track(departures)
     sides = {}
     for _, _, line, to, track in departures:
         sides.setdefault((line, to), side_of(track, first))
@@ -1074,13 +1079,15 @@ def directions(departures):
                   key=lambda entry: (line_order(entry[0]), entry[1]))
 
 
-def first_track(departures):
-    return min((track for *_, track in departures), key=lambda track: (len(track), track), default="")
+def first_track(stop):
+    with closing(connect()) as db:
+        row = db.execute("SELECT first FROM tracks WHERE stop = ?", (stop,)).fetchone()
+    return row[0] if row else ""
 
 
 def side_of(track, first):
-    """1 or 2. All trains are on side 1 if VVS names no tracks. The person can change it on the page."""
-    return 1 if track == first else 2
+    """1 or 2. A train without a track is on side 1. The person can change it on the page."""
+    return 1 if track in ("", first) else 2
 
 
 def draw_departures(draw, look, screen):
@@ -1090,7 +1097,7 @@ def draw_departures(draw, look, screen):
         return
     fetched, departures = stored_board(look["stop"]["id"])
     now, own = time.time(), {(entry["line"], entry["to"]): entry for entry in look["lines"]}
-    split, first = look.get("split", ""), first_track(departures)
+    split, first = look.get("split", ""), first_track(look["stop"]["id"])
     sides = [[], []]
     for planned, expected, line, to, track in departures:
         entry = own.get((line, to), {"show": True, "text": ""})
@@ -1294,7 +1301,7 @@ def preview(data):
     slide = check_slide(data["slide"], photos, screen_size(portrait))
     get_ready(slide)
     return {"png": base64.b64encode(to_png(render(slide, kids, tests, portrait))).decode(),
-            "directions": directions(stored_board(stop_of(slide))[1]) if stop_of(slide) else [],
+            "directions": directions(stored_board(stop_of(slide))[1], first_track(stop_of(slide))) if stop_of(slide) else [],
             "boxes": {item["id"]: item_box(item, screen_size(portrait)) for item in slide.get("items", [])}}
 
 

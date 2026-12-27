@@ -825,9 +825,15 @@ class ServerTest(unittest.TestCase):
     def test_split_by_side_of_the_track(self):
         def on(track, *args):
             return ride(*args, location={"properties": {"platform": track}})
+        self.web.side_effect = lambda url: {"stopEvents": [on("2", 5), on("1", 7, "U91", "Nordstadt")]}
+        server.refresh_board(STOP["id"])
+        self.web.side_effect = lambda url: {"stopEvents": [on("2", 5)]}
+        server.refresh_board(STOP["id"], 0)  # an answer without track 1 does not change the sides
+        self.assertEqual(server.directions(server.stored_board(STOP["id"])[1], server.first_track(STOP["id"])),
+                         [("U92", "Messe", 2)])
         self.board(on("2", 5), on("1", 7, "U91", "Nordstadt"), on("1", 9, "U92", "Westbad"), on("2", 12, "U91", "Kurzweg"))
         _, departures = server.stored_board(STOP["id"])
-        self.assertEqual(server.directions(departures), [("U91", "Kurzweg", 2), ("U91", "Nordstadt", 1),
+        self.assertEqual(server.directions(departures, server.first_track(STOP["id"])), [("U91", "Kurzweg", 2), ("U91", "Nordstadt", 1),
                                                          ("U92", "Messe", 2), ("U92", "Westbad", 1)])
 
         def order(portrait=False, **look):
@@ -865,6 +871,8 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(self.save()["slides"][0]["look"]["split"], "")
 
     def test_split_slides_stay_on_the_screen(self):
+        with closing(server.connect()) as db, db:
+            db.execute("INSERT INTO tracks VALUES (?, '0')", (STOP["id"],))
         full = [ride(number, f"U{80 + number % 19}", "Sehr lange Richtung " * 4, late=number,
                      location={"properties": {"platform": str(number % 2)}}) for number in range(1, 90)]
         for events, age in ((full, 0), (full, 600), (full[:1], 0), (full[1::2] + full[:1], 0), (full[::2], 600)):
