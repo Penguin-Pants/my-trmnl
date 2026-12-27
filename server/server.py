@@ -22,6 +22,7 @@ PORT = 8080
 DB_PATH = os.environ.get("DB_PATH", "/data/trmnl.db")
 PAGE = Path(__file__).with_name("page.html").read_bytes()
 DEFAULTS = {"message": "Write a message on the web page.", "size": "medium", "minutes": "60",
+            "quiet": "0", "quiet_from": "23:00", "quiet_to": "06:00",  # no updates between these times
             "battery": "", "seen": "",
             # the old page kept its screens in these; now only migrate() reads them
             "text_on": "1", "text_pos": "1", "picture_on": "1", "picture_pos": "2",
@@ -158,6 +159,7 @@ def document():
         tests = [dict(zip(fields, row))
                  for row in db.execute("SELECT id, kid, subject, date, note FROM tests ORDER BY date, id")]
         return {"version": int(settings["version"]), "minutes": int(settings["minutes"]),
+                "quiet": {"on": settings["quiet"] == "1", "from": settings["quiet_from"], "to": settings["quiet_to"]},
                 "kids": kids, "tests": tests, "slides": read_slides(db)}
 
 
@@ -263,6 +265,15 @@ def check_slide(data, photos):
                              "cols": columns}}
 
 
+def check_quiet(data):
+    for clock in (data["from"], data["to"]):
+        if not isinstance(clock, str) or not re.fullmatch(r"([01][0-9]|2[0-3]):[0-5][0-9]", clock):
+            raise Refused("A sleep time is not valid.")
+    if data["from"] == data["to"]:
+        raise Refused("The sleep period must start and end at different times.")
+    return {"quiet": "1" if data["on"] is True else "0", "quiet_from": data["from"], "quiet_to": data["to"]}
+
+
 def check_school(data):
     kids = unique([{"id": whole(kid["id"], 1, MAX_ID), "name": clean(kid["name"], 30, "The name")}
                    for kid in data["kids"]])
@@ -304,7 +315,7 @@ def save(data):
         version = int(db.execute("SELECT value FROM settings WHERE key = 'version'").fetchone()[0])
         if whole(data["version"], 0, MAX_ID) != version:
             return None
-        minutes = whole(data["minutes"], 1, 1440)
+        minutes, quiet = whole(data["minutes"], 1, 1440), check_quiet(data["quiet"])
         kids, tests = check_school(data)
         slides = check_slides(data, picture_numbers(db))
         for number in used_pictures(read_slides(db)) - used_pictures(slides):
@@ -317,7 +328,7 @@ def save(data):
                        " VALUES (:id, :kid, :subject, :date, :note)", tests)
         write_slides(db, slides)
         db.executemany("INSERT OR REPLACE INTO settings VALUES (?, ?)",
-                       [("minutes", str(minutes)), ("version", str(version + 1))])
+                       [("minutes", str(minutes)), ("version", str(version + 1)), *quiet.items()])
     weather_wanted.set()
     return version + 1
 
@@ -1127,6 +1138,24 @@ def to_png(image):
     return out.getvalue()
 
 
+def sleep_seconds(doc, now):
+    """How long the device sleeps. An update that would fall in the sleep period moves to its end."""
+    wake, quiet = now + timedelta(minutes=doc["minutes"]), doc["quiet"]
+    clock = wake.strftime("%H:%M")
+    if quiet["from"] < quiet["to"]:
+        asleep = quiet["from"] <= clock < quiet["to"]
+    else:  # over midnight
+        asleep = clock >= quiet["from"] or clock < quiet["to"]
+    if quiet["on"] and asleep:
+        hour, minute = map(int, quiet["to"].split(":"))
+        end = wake.replace(hour=hour, minute=minute, second=0, microsecond=0)
+        wake = end if end > wake else end + timedelta(days=1)
+        if wake - now > timedelta(days=1):  # longer than the device can sleep: the end of this night, not the next
+            wake -= timedelta(days=1)
+    # timestamps, because a night can have a change to or from summer time
+    return math.ceil(wake.timestamp() - now.timestamp())
+
+
 def remember_device(headers):
     """Keep only valid values, so a bad or manual request changes nothing."""
     try:
@@ -1182,7 +1211,7 @@ class Handler(BaseHTTPRequestHandler):
             doc = document()
             # tobytes() is already the panel format: MSB first, 1 = white
             self.reply("application/octet-stream", render(slide, doc["kids"], doc["tests"]).tobytes(),
-                       {"X-Sleep-Seconds": str(doc["minutes"] * 60)})
+                       {"X-Sleep-Seconds": str(sleep_seconds(doc, datetime.now()))})
         else:
             self.send_error(404)
 

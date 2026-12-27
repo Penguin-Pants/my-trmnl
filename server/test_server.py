@@ -259,6 +259,34 @@ class ServerTest(unittest.TestCase):
         self.save(minutes=45)
         self.assertEqual(self.fetch("/image.raw")[0]["X-Sleep-Seconds"], "2700")
 
+    def test_sleep_period_moves_the_next_update(self):
+        def seconds(now, minutes=60, on=True, start="23:00", end="06:00"):
+            doc = {"minutes": minutes, "quiet": {"on": on, "from": start, "to": end}}
+            return server.sleep_seconds(doc, datetime.fromisoformat(f"2027-01-04T{now}"))
+        hour = 3600
+        self.assertEqual(seconds("21:59:59"), hour)  # wakes just before the period
+        self.assertEqual(seconds("22:00:00"), 8 * hour)
+        self.assertEqual(seconds("22:30:00"), 7.5 * hour)
+        self.assertEqual(seconds("02:00:00"), 4 * hour)  # the button woke it at night
+        self.assertEqual(seconds("05:30:00"), hour)
+        self.assertEqual(seconds("05:00:00"), hour)
+        self.assertEqual(seconds("22:30:00", on=False), hour)
+        self.assertEqual(seconds("12:50:00", 15, start="13:00", end="14:30"), 100 * 60)  # by day
+        self.assertEqual(seconds("14:20:00", 15, start="13:00", end="14:30"), 15 * 60)
+        self.assertEqual(seconds("22:00:00", 1440), 24 * hour)
+        self.assertEqual(seconds("23:30:00", 1440), 6.5 * hour)  # the device cannot sleep longer than a day
+        self.save(minutes=7)
+        self.assertEqual(self.fetch("/image.raw")[0]["X-Sleep-Seconds"], "420")
+        quiet = {"on": True, "from": "00:00", "to": "23:59"}
+        self.assertEqual(self.save(quiet=quiet)["quiet"], quiet)
+        now = datetime.now()
+        left = (now.replace(hour=23, minute=59, second=0, microsecond=0) - now).total_seconds()
+        if left > 480:
+            self.assertAlmostEqual(int(self.fetch("/image.raw")[0]["X-Sleep-Seconds"]), left, delta=5)
+        for bad in ({"from": "24:00"}, {"to": "6:00"}, {"to": None}, {"from": "23:59"}):
+            self.refused_save(quiet=quiet | bad)
+        self.assertEqual(server.document()["quiet"], quiet)
+
     def test_moved_hidden_and_deleted_slides_do_not_break_the_order(self):
         one, two, three = (self.text_slide(number) for number in (1, 2, 3))
         self.save(slides=[one, two, three])

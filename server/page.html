@@ -29,11 +29,13 @@ input[type=range]{width:100%;height:44px;accent-color:var(--act)}
 label{display:block;font-size:14px;color:var(--soft)}
 label>input,label>select,label>textarea{display:block;width:100%;margin-top:3px;color:var(--ink);font-size:16px}
 header{background:var(--pane);border-bottom:1px solid var(--line);padding:10px 16px;display:flex;flex-wrap:wrap;align-items:center;gap:8px 24px}
-#rate{display:flex;align-items:center;gap:8px;color:var(--ink);font-size:16px}
-#rate select{width:auto;margin:0}
+.rate,#period{display:flex;align-items:center;gap:8px;color:var(--ink);font-size:16px}
+.rate>input{width:auto;margin:0;padding:0 8px}
+#minutes{width:84px}
 #state{margin-left:auto}
 #state.bad{color:var(--bad);font-weight:600}
-main{display:grid;grid-template-columns:216px minmax(0,1fr) 350px;grid-template-rows:minmax(0,1fr);height:calc(100dvh - 65px)}
+main{display:grid;grid-template-columns:216px minmax(0,1fr) 350px;grid-template-rows:minmax(0,1fr);flex:1;min-height:0}
+@media(min-width:1181px){body{height:100dvh;display:flex;flex-direction:column}}
 nav{background:var(--pane);border-right:1px solid var(--line);display:flex;flex-direction:column;position:relative;z-index:4}
 #new{margin:12px}
 #strip{list-style:none;margin:0;padding:2px 12px 12px;overflow:auto;flex:1}
@@ -53,7 +55,7 @@ nav{background:var(--pane);border-right:1px solid var(--line);display:flex;flex-
 #work{overflow:auto;padding:12px 20px 20px;display:flex;flex-direction:column;gap:12px}
 .bar{display:flex;flex-wrap:wrap;gap:6px}
 #acts{justify-content:center}
-#stage{position:relative;width:100%;max-width:calc((100dvh - 220px)*5/3);margin:0 auto;flex:none;border:1px solid var(--line);box-shadow:0 2px 10px #0003;background:#fff}
+#stage{position:relative;width:100%;max-width:calc((100dvh - 250px)*5/3);margin:0 auto;flex:none;border:1px solid var(--line);box-shadow:0 2px 10px #0003;background:#fff}
 #stage>img{display:block;width:100%;aspect-ratio:5/3;-webkit-user-drag:none;user-select:none}
 #stage.crop>img{cursor:ns-resize;touch-action:none}
 #stage.crop.wide>img{cursor:ew-resize}
@@ -76,7 +78,7 @@ form.box{background:var(--tint);border-radius:8px;padding:12px;margin-bottom:8px
 .row .bar button{border:1px solid var(--line);border-radius:6px;padding:0 10px}
 .row{padding-block:3px}
 label.pick{display:flex;align-items:center;gap:10px;font-size:16px;color:var(--ink);min-height:44px}
-label.pick input{width:20px;height:20px;min-height:0;margin:0;accent-color:var(--act)}
+label.pick input{flex:none;width:20px;height:20px;min-height:0;margin:0;accent-color:var(--act)}
 details{margin-top:18px}
 summary{min-height:44px;padding-top:10px;cursor:pointer;color:var(--act)}
 a{color:var(--act)}
@@ -90,6 +92,8 @@ aside{border:0;margin:0 20px 80px;border-radius:8px}}
 @media(max-width:700px){header{padding:8px 12px;gap:4px 12px}
 #state{margin:0;width:100%}
 #round{width:100%}
+div.rate{flex-wrap:wrap;gap:0 8px}
+#period{width:100%}
 main{display:block}
 nav{height:auto;position:relative;border-right:0;border-bottom:1px solid var(--line);flex-direction:row;align-items:center}
 #new{margin:8px 0 8px 12px;height:76px;width:62px;padding:0 4px;flex:none;line-height:1.2}
@@ -107,7 +111,9 @@ aside{margin:0 0 90px;border-radius:0}}
 <body>
 <header>
 <h1>TRMNL</h1>
-<label id="rate">Next slide every <select id="minutes"></select></label>
+<label class="rate">Next slide every <input type="number" id="minutes" min="1" max="1440" step="1" required inputmode="numeric"> minutes</label>
+<div class="rate"><label class="pick"><input type="checkbox" id="quiet">Sleep</label>
+<span id="period" hidden><label class="rate">from <input type="time" id="from" required></label><label class="rate">to <input type="time" id="to" required></label></span></div>
 <span class="soft" id="round"></span>
 <span class="soft" id="state" role="status">Loading</span>
 </header>
@@ -169,7 +175,6 @@ const TESTS_LOOK = { style: "list", gap: "Medium", rows: "Normal", side: false, 
 const WEATHER_LOOK = { view: "full", show: Object.keys(FACTS) };
 const BOARDS = { rows: "One row per direction", list: "One list by time" };
 const DEPARTURES_LOOK = { view: "rows", stop: null, lines: [] };
-const RATES = { 15: "15 minutes", 30: "30 minutes", 60: "1 hour", 120: "2 hours", 240: "4 hours", 720: "12 hours", 1440: "1 day" };
 const WIDTH = 800, HEIGHT = 480;
 
 const $ = id => document.getElementById(id);
@@ -183,7 +188,7 @@ const noon = text => new Date(text + "T12:00");
 const showDay = text => `${["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][noon(text).getDay()]} ${two(noon(text).getDate())}.${two(noon(text).getMonth() + 1)}.`;
 const daysLeft = text => { const days = Math.round((noon(text) - noon(inDays(0))) / 864e5); return ["today", "tomorrow"][days] || `in ${days} days`; };
 
-let doc;            // what the server stores: version, minutes, kids, tests, slides
+let doc;            // what the server stores: version, minutes, quiet, kids, tests, slides
 let info;           // what only the server changes: next, city, place, seen, battery, low
 let photos = {};    // number -> [width, height]
 let selected = 0, item = null, panel = "", tab = "list", editing = null;
@@ -221,17 +226,17 @@ function status(text, bad = false) {
 }
 
 function accept(data) {
-  const { version, minutes, kids, tests, slides, photos: sizes, ...rest } = data;
+  const { version, minutes, quiet, kids, tests, slides, photos: sizes, ...rest } = data;
   photos = { ...photos, ...sizes };
   info = rest;
-  return { version, minutes, kids, tests, slides };
+  return { version, minutes, quiet, kids, tests, slides };
 }
 
 function showDevice() {
   const shown = doc.slides.filter(visible).length, minutes = shown * doc.minutes, hours = Math.floor(minutes / 60);
   const round = [hours && `${hours} h`, minutes % 60 && `${minutes % 60} min`].filter(Boolean).join(" ");
   const device = info.seen ? `Device last seen ${info.seen}, battery ${info.battery || "unknown"} V${info.low ? " (low)" : ""}` : "The device has not reported yet";
-  $("round").textContent = `${shown} ${shown === 1 ? "slide" : "slides"}, a full round takes ${round || "0 min"}. ${device}.`;
+  $("round").textContent = `${shown} ${shown === 1 ? "slide" : "slides"}, a full round takes ${round || "0 min"}${doc.quiet.on ? " plus the sleep period" : ""}. ${device}.`;
 }
 
 let saveTimer, saving = false, unsaved = false, refused = false;
@@ -568,10 +573,15 @@ function side() {
   for (const id of open) if ($(id)) $(id).open = true;
 }
 
+function settings() {
+  // an equal value is not written again: that would move the cursor in a time field
+  for (const [id, value] of [["minutes", String(doc.minutes)], ["from", doc.quiet.from], ["to", doc.quiet.to]]) if ($(id).value !== value) $(id).value = value;
+  $("quiet").checked = doc.quiet.on;
+  $("period").hidden = !doc.quiet.on;
+}
+
 function render() {
-  const rates = { ...RATES, [doc.minutes]: RATES[doc.minutes] || `${doc.minutes} minutes` };
-  $("minutes").innerHTML = Object.entries(rates).map(([value, text]) => `<option value="${value}">${text}</option>`).join("");
-  $("minutes").value = doc.minutes;
+  settings();
   if (!doc.kids.some(kid => kid.id === lastKid)) lastKid = doc.kids[0]?.id || 0;
   const focus = document.activeElement?.closest("[data-act]");
   strip();
@@ -736,7 +746,21 @@ document.addEventListener("keydown", event => {
   if ((event.ctrlKey || event.metaKey) && event.key === "z" && !/INPUT|TEXTAREA/.test(event.target.tagName)) { event.preventDefault(); undo(); }
 });
 $("new").onclick = () => { if (doc) menu($("menu").hidden); };
-$("minutes").onchange = event => change(() => doc.minutes = Number(event.target.value));
+$("minutes").onchange = event => {
+  if (event.target.checkValidity()) return change(() => doc.minutes = Number(event.target.value));
+  settings();
+  toast("Not changed. Enter whole minutes from 1 to 1440 (one day).");
+};
+$("quiet").onchange = event => change(() => doc.quiet.on = event.target.checked);
+for (const id of ["from", "to"]) $(id).onkeydown = event => { if (event.key === "Enter") event.target.blur(); };
+// when the field is left, because a time is not complete while it is typed
+for (const id of ["from", "to"]) $(id).onblur = event => {
+  const { value } = event.target;
+  if (value === doc.quiet[id]) return;
+  if (value && value !== doc.quiet[id === "from" ? "to" : "from"]) return change(() => doc.quiet[id] = value);
+  settings();
+  toast("Not changed. The sleep period needs two different times.");
+};
 
 // typing and the crop slider: one Undo step each, and the panel stays as it is
 $("side").addEventListener("input", event => {
