@@ -60,6 +60,7 @@ nav{background:var(--pane);border-right:1px solid var(--line);display:flex;flex-
 #stage.crop>img{cursor:ns-resize;touch-action:none}
 #stage.crop.wide>img{cursor:ew-resize}
 .item{position:absolute;transform:translate(-50%,-50%);border:2px dashed transparent;min-height:0!important;padding:0!important;background:none!important;border-radius:3px;cursor:move!important;touch-action:none}
+.item.part[aria-pressed=false]{touch-action:pan-y}
 .item:hover{border-color:#1746c988}
 .item[aria-pressed=true]{border:2px solid #1746c9!important}
 aside{background:var(--pane);border-left:1px solid var(--line);padding:16px;overflow:auto}
@@ -176,7 +177,8 @@ const COLUMNS = { date: "Date", days: "Days left", subject: "Subject", note: "No
 const GAPS = ["None", "Small", "Medium", "Large"], ROWS = ["Tight", "Normal", "Wide", "Extra wide"];
 const VIEWS = { full: "Today and next days", hours: "Hour by hour", simple: "Big and simple" };
 const FACTS = { feels: "Feels like", rain: "Chance of rain", wind: "Wind", sun: "Sunrise and sunset" };
-const TESTS_LOOK = { style: "list", gap: "Medium", rows: "Normal", side: false, cols: ["date", "days", "subject", "note"] };
+const TESTS_LOOK = { style: "list", gap: "Medium", rows: "Normal", side: false, cols: ["date", "days", "subject", "note"],
+  title: "", moves: { landscape: {}, portrait: {} } };
 const WEATHER_LOOK = { view: "full", show: Object.keys(FACTS) };
 const BOARDS = { rows: "One row per direction", list: "One list by time" };
 const SPLITS = { "": "All together", below: "One below the other", beside: "Side by side" };
@@ -240,6 +242,7 @@ function accept(data) {
   const { version, minutes, portrait, quiet, kids, tests, slides, photos: sizes, ...rest } = data;
   photos = { ...photos, ...sizes };
   info = rest;
+  for (const entry of slides) if (entry.type === "tests") entry.look = { ...copy(TESTS_LOOK), ...entry.look };  // new settings
   return { version, minutes, portrait, quiet, kids, tests, slides };
 }
 
@@ -318,7 +321,7 @@ async function drawPictures() {
     const key = keyOf(entry), old = shots[entry.id], portrait = doc.portrait;
     try {
       const data = await send("/preview", JSON.stringify({ slide: entry, kids: doc.kids, tests: doc.tests, portrait }));
-      shots[entry.id] = { key, portrait, png: "data:image/png;base64," + data.png, boxes: data.boxes, stop: entry.look?.stop?.id, directions: data.directions };
+      shots[entry.id] = { key, portrait, png: "data:image/png;base64," + data.png, boxes: data.boxes, moves: data.moves, stop: entry.look?.stop?.id, directions: data.directions };
       // the directions can be new. Never replace the field that is in use: the next picture tries again.
       if (entry.id === slide().id && $("directions") && !$("directions").contains(document.activeElement)) $("directions").innerHTML = directionList(slide());
     } catch (error) {
@@ -333,7 +336,7 @@ async function drawPictures() {
 function showPicture(id) {
   const shot = shotOf(id), thumb = document.querySelector(`#strip [data-id="${id}"] img`);
   if (thumb && shot?.png) thumb.src = shot.png;
-  if (id === slide().id) stage();
+  if (id === slide().id) { stage(); fillMoves(); }
 }
 
 // ---- changing the document
@@ -375,6 +378,19 @@ function boxOf(part) {
     : [Math.min(wide - 24, part.text.length * size * 0.6 + 16), size * 1.25 + 6];
   const inside = (value, length, total) => Math.max(length / 2, Math.min(total - length / 2, value));
   return { x: inside(x, width, wide), y: inside(y, height, high), width, height };
+}
+
+// School tests: where the title ("title"), all kids ("all") or one kid (its number) are moved to, in dots.
+// The server keeps every part on the slide, so its answer counts when the picture is up to date.
+const moves = () => slide().look.moves[doc.portrait ? "portrait" : "landscape"];
+const moveOf = key => (shots[slide().id]?.key === keyOf(slide()) && shots[slide().id].moves?.[key]) || moves()[key] || [0, 0];
+function setMove(key, place) {
+  const [right, down] = place.map(value => Math.max(-800, Math.min(800, Math.round(value) || 0)));
+  if (right || down) moves()[key] = [right, down];
+  else delete moves()[key];
+}
+function fillMoves() {
+  for (const field of $("side").querySelectorAll("[data-move]")) if (field !== document.activeElement) field.value = moveOf(field.dataset.move)[field.dataset.axis];
 }
 
 function addItem(part) {
@@ -445,21 +461,23 @@ function stage() {
   const entry = slide(), shot = shotOf(entry.id), size = photos[entry.photo], image = $("stage").querySelector("img"), [wide, high] = slideSize();
   image.src = shot?.png || "data:,";
   $("stage").className = size ? "crop" + (size[0] / size[1] > wide / high ? " wide" : "") : "";
-  const old = [...$("stage").querySelectorAll(".item")], parts = entry.items || [];
+  const old = [...$("stage").querySelectorAll(".item")], tests = entry.type === "tests";
+  const parts = tests ? Object.keys(shot?.boxes || {}).map(id => ({ id })) : entry.items || [];
   for (const part of parts) {
-    let element = old.find(other => Number(other.dataset.id) === part.id);
+    let element = old.find(other => other.dataset.id === String(part.id));
     if (!element) {
       element = document.createElement("button");
       element.className = "item";
       element.dataset.id = part.id;
       $("stage").append(element);
     }
-    const box = boxOf(part);
+    const [x, y, width, height] = tests ? shot.boxes[part.id] : [], box = tests ? { x, y, width, height } : boxOf(part);
+    element.classList.toggle("part", tests);
     element.style.cssText = `left:${box.x / wide * 100}%;top:${box.y / high * 100}%;width:${box.width / wide * 100}%;height:${box.height / high * 100}%`;
     element.setAttribute("aria-pressed", part.id === item);
-    element.setAttribute("aria-label", `${part.kind === "text" ? "Text" : "Symbol"} ${part.text}. Drag, or use the arrow keys.`);
+    element.setAttribute("aria-label", `${tests ? partName(part.id) : `${part.kind === "text" ? "Text" : "Symbol"} ${part.text}`}. Drag, or use the arrow keys.`);
   }
-  for (const element of old) if (!parts.some(part => part.id === Number(element.dataset.id))) element.remove();
+  for (const element of old) if (!parts.some(part => String(part.id) === element.dataset.id)) element.remove();
 }
 
 const choice = (name, options, current) => `<div class="bar">${options.map(([value, text]) =>
@@ -503,6 +521,19 @@ function testsPanel() {
       <form data-form="kid"><label>New kid<input name="name" maxlength="30" required autocomplete="off"></label><button>Add kid</button></form></details>`;
 }
 
+const partName = key => key === "title" ? "Title" : key === "all" ? "All kids together" : doc.kids.find(kid => String(kid.id) === key)?.name || "Kid";
+
+function placePanel(look, merged) {
+  const coming = upcoming(), keys = [...(look.title.trim() ? ["title"] : []), "all",
+    ...(merged ? [] : doc.kids.filter(kid => coming.some(test => test.kid === kid.id)).map(kid => String(kid.id)))];
+  const field = (key, axis, text) => `<label>${text}<input type="number" step="1" min="-800" max="800" data-move="${key}" data-axis="${axis}"
+    aria-label="${esc(partName(key))}, ${text.toLowerCase()}" value="${moveOf(key)[axis]}"></label>`;
+  return `<h3>Position</h3><p class="soft">Drag the title or a table on the slide. On a phone, tap it first. Or type pixels: a minus number moves it left or up.
+    Portrait and landscape each have their own positions.</p>
+    <div class="gap">${keys.map(key => group(esc(partName(key)), `<div class="two">${field(key, 0, "Right")}${field(key, 1, "Down")}</div>`)).join("")}
+    ${button("unmove", "Reset all positions")}</div>`;
+}
+
 function layoutPanel(look) {
   const merged = look.cols.includes("kid"), names = [...look.cols, ...Object.keys(COLUMNS).filter(name => !look.cols.includes(name))];
   const rows = names.map(name => {
@@ -511,7 +542,8 @@ function layoutPanel(look) {
     return `<div class="row"><label class="pick"><input type="checkbox" data-column="${name}" ${place < 0 ? "" : "checked"}
       ${off(place >= 0 && look.cols.length < 2)}>${COLUMNS[name]}</label><span class="bar">${shift(-1, "Left")}${shift(1, "Right")}</span></div>`;
   });
-  return `<h2>Layout and spacing</h2><div class="gap">${group("Style", choice("style", [["list", "List"], ["table", "Table with borders"]], look.style))}`
+  return `<h2>Layout and spacing</h2><div class="gap"><label>Title (optional)<input id="title" maxlength="60" autocomplete="off"
+    placeholder="Upcoming Klassenarbeiten" value="${esc(look.title)}"></label></div>${placePanel(look, merged)}<div class="gap">${group("Style", choice("style", [["list", "List"], ["table", "Table with borders"]], look.style))}`
     + (merged ? '<p class="soft">Kid is a column, so all tests are in one list sorted by date.</p>'
       : group("Space between kids", choice("gap", same(GAPS), look.gap))
       + group("Kids", choice("side", [["false", "One below the other"], ["true", "Side by side"]], look.side)
@@ -694,12 +726,14 @@ const actions = {
     [cols[place], cols[other]] = [cols[other], cols[place]];
     setLook({ cols });
   },
+  unmove: () => change(() => { for (const key of Object.keys(moves())) delete moves()[key]; }),
   edit: element => { editing = Number(element.dataset.id); side(); $("subject" + editing).focus(); },
   cancel: () => { editing = null; side(); },
   removeTest: element => { change(() => doc.tests = doc.tests.filter(test => test.id !== Number(element.dataset.id))); toast("Test deleted.", true); },
   removeKid: element => {
     const id = Number(element.dataset.id);
-    change(() => { doc.kids = doc.kids.filter(kid => kid.id !== id); doc.tests = doc.tests.filter(test => test.kid !== id); });
+    change(() => { doc.kids = doc.kids.filter(kid => kid.id !== id); doc.tests = doc.tests.filter(test => test.kid !== id);
+      for (const entry of doc.slides) if (entry.type === "tests") for (const shape of Object.values(entry.look.moves)) delete shape[id]; });
     toast("Kid and tests deleted.", true);
   },
   newBlank: () => insert([freeSlide(null)]),
@@ -792,10 +826,12 @@ for (const id of ["from", "to"]) $(id).onblur = event => {
 
 // typing and the crop slider: one Undo step each, and the panel stays as it is
 $("side").addEventListener("input", event => {
-  const own = "own" in event.target.dataset, head = event.target.dataset.head, field = head ? `head ${head}` : own ? `own ${event.target.dataset.line} ${event.target.dataset.to}` : event.target.id;
-  if (!own && !head && field !== "words" && field !== "crop") return;
+  const own = "own" in event.target.dataset, { head, move: key, axis } = event.target.dataset, field = key ? `move ${key} ${axis}` : head ? `head ${head}` : own ? `own ${event.target.dataset.line} ${event.target.dataset.to}` : event.target.id;
+  if (!own && !head && !key && field !== "title" && field !== "words" && field !== "crop") return;
   if (typing !== field + item) { remember(); typing = field + item; bars(); }
-  if (own) setLine(event.target.dataset, { text: event.target.value });
+  if (key) setMove(key, moveOf(key).map((value, place) => place === Number(axis) ? Number(event.target.value) : value));
+  else if (field === "title") slide().look.title = event.target.value;
+  else if (own) setLine(event.target.dataset, { text: event.target.value });
   else if (head) {
     slide().look.sides = sidesOf(slide().look).map((side, place) => place === Number(head) ? event.target.value : side);
     $("side").querySelectorAll(`[data-side] option[value="${Number(head) + 1}"]`).forEach(option => option.textContent = event.target.value || `Side ${Number(head) + 1}`);
@@ -807,6 +843,8 @@ $("side").addEventListener("input", event => {
 });
 $("side").addEventListener("change", event => {
   typing = null;
+  if (event.target.id === "title") return;
+  if ("move" in event.target.dataset) { event.target.value = moveOf(event.target.dataset.move)[event.target.dataset.axis]; return; }
   const { column, fact } = event.target.dataset, look = slide().look;
   if ("direction" in event.target.dataset) change(() => setLine(event.target.dataset, { show: event.target.checked }));
   if ("side" in event.target.dataset) change(() => setLine(event.target.dataset, { side: Number(event.target.value) }));
@@ -819,7 +857,13 @@ $("side").addEventListener("change", event => {
 $("stage").addEventListener("pointerdown", event => {
   if (!doc) return;
   const element = event.target.closest(".item"), [width, height] = slideSize(), scale = width / $("stage").clientWidth;
-  if (element) {
+  if (element && slide().type === "tests") {
+    const key = element.dataset.id, first = item !== key, box = shotOf(slide().id).boxes[key];
+    if (first) { item = key; tab = "look"; bars(); side(); stage(); }
+    if (first && event.pointerType === "touch") return;  // the first touch can also scroll the page
+    element.focus({ preventScroll: true });
+    drag = { key, from: moveOf(key), middle: (width - box[2]) / 2 - (box[0] - box[2] / 2), x: event.clientX, y: event.clientY, scale };
+  } else if (element) {
     const part = slide().items.find(other => other.id === Number(element.dataset.id)), box = boxOf(part);
     if (item !== part.id) { item = part.id; panel = ""; bars(); side(); stage(); }
     element.focus({ preventScroll: true });
@@ -842,7 +886,12 @@ $("stage").addEventListener("pointermove", event => {
     remember();
     drag.moved = true;
   }
-  if (drag.part) {
+  if (drag.key) {
+    // it snaps to its automatic place, and the title also to the middle of the slide
+    const near = (value, ...marks) => marks.find(mark => Math.abs(value - mark) < 8) ?? value;
+    setMove(drag.key, [near(drag.from[0] + right, 0, ...(drag.key === "title" ? [drag.from[0] + drag.middle] : [])), near(drag.from[1] + down, 0)]);
+    fillMoves();
+  } else if (drag.part) {
     Object.assign(drag.part, toStored(drag.startX + right, drag.startY + down));
     const box = boxOf(drag.part), middle = slideSize()[0] / 2;
     Object.assign(drag.part, toStored(Math.abs(box.x - middle) < 10 ? middle : box.x, box.y));
@@ -861,6 +910,12 @@ for (const name of ["pointerup", "pointercancel"]) $("stage").addEventListener(n
 $("stage").addEventListener("keydown", event => {
   const element = event.target.closest(".item"), step = { ArrowLeft: [-10, 0], ArrowRight: [10, 0], ArrowUp: [0, -10], ArrowDown: [0, 10] }[event.key];
   if (!element) return;
+  if (slide().type === "tests") {
+    if (!step) return;
+    event.preventDefault();
+    item = element.dataset.id;
+    return change(() => setMove(item, moveOf(item).map((value, axis) => value + step[axis])));
+  }
   item = Number(element.dataset.id);
   if (event.key === "Delete" || event.key === "Backspace") { event.preventDefault(); actions.removeItem(); }
   if (!step) return;

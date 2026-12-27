@@ -41,7 +41,12 @@ NAME_HEIGHT = 38  # name of a kid
 LINE_HEIGHT = 28  # second line of a test, in portrait
 ROW_HEIGHTS = {"Tight": 28, "Normal": 34, "Wide": 44, "Extra wide": 56}
 TESTS_LOOK = {"style": "list", "gap": "Medium", "rows": "Normal", "side": False,
-              "cols": ["date", "days", "subject", "note"]}
+              "cols": ["date", "days", "subject", "note"], "title": "",
+              # dots right and down from the automatic place, for "title", "all" or the number of a kid
+              "moves": {"landscape": {}, "portrait": {}}}
+MAX_MOVE = 800
+TOP, EDGE = 10, 16  # automatic place of the first line
+KID_WIDTH = 240  # a table that is moved to the right gets narrower, but not more than this
 WEATHER_VIEWS = ("full", "hours", "simple")
 WEATHER_FACTS = ("feels", "rain", "wind", "sun")
 WEATHER_LOOK = {"view": "full", "show": list(WEATHER_FACTS)}
@@ -256,6 +261,19 @@ def check_stop(number):
     return number
 
 
+def check_moves(moves):
+    checked = {}
+    for shape in TESTS_LOOK["moves"]:
+        if len(moves[shape]) > 50:
+            raise Refused("There are too many positions.")
+        checked[shape] = {}
+        for key, (right, down) in moves[shape].items():
+            if not re.fullmatch(r"title|all|[1-9][0-9]{0,15}", key):
+                raise Refused("The page sent an unknown position. Reload the page.")
+            checked[shape][key] = [whole(right, -MAX_MOVE, MAX_MOVE), whole(down, -MAX_MOVE, MAX_MOVE)]
+    return checked
+
+
 def check_slide(data, photos, screen):
     kind = one_of(data["type"], ("free", "weather", "tests", "departures"))
     slide = {"id": whole(data["id"], 1, MAX_ID), "type": kind, "hidden": data["hidden"] is True}
@@ -273,12 +291,14 @@ def check_slide(data, photos, screen):
     if kind == "weather":
         return slide | {"look": {"view": one_of(look["view"], WEATHER_VIEWS),
                                  "show": some_of(look["show"], WEATHER_FACTS)}}
+    look = TESTS_LOOK | look  # a slide from before the title has no "title" and "moves"
     columns = some_of(look["cols"], COLUMNS)
     if not columns:
         raise Refused("Choose at least one column.")
     return slide | {"look": {"style": one_of(look["style"], ("list", "table")), "gap": one_of(look["gap"], KID_GAPS),
                              "rows": one_of(look["rows"], ROW_HEIGHTS), "side": look["side"] is True,
-                             "cols": columns}}
+                             "cols": columns, "title": clean(look["title"], 60, "The title", empty=True),
+                             "moves": check_moves(look["moves"])}}
 
 
 def check_quiet(data):
@@ -955,25 +975,65 @@ def cell(test, column, kids):
     return kids[test["kid"]] if column == "kid" else test[column]
 
 
+def between(value, low, high):
+    return max(low, min(high, value))
+
+
+def moves_of(look, screen):
+    return look["moves"]["portrait" if screen == PORTRAIT else "landscape"]
+
+
+def title_lines(look, screen):
+    """(font, lines, line height) of the title. A long title gets smaller, then it gets more lines."""
+    room = screen[0] - 2 * EDGE
+    points = next((points for points in range(36, 23, -2) if width_of(look["title"], load_font(points)) <= room), 24)
+    font = load_font(points)
+    return font, wrap(look["title"], font, room) if look["title"] else [], points * 5 // 4
+
+
 def place_tests(kids, tests, look, screen=LANDSCAPE, lines=1):
-    """Fit the soonest tests on the slide: ([(kid name or "", tests, x, y)], number left out)."""
-    row, title = row_height(look, screen, lines), look["style"] == "table"
+    """Fit the soonest tests on the slide: ([(kid number or "all", tests, x, y, move)], number left out, end, move of all).
+
+    A move is what is left of the wanted one after the limits of the slide."""
+    row, header = row_height(look, screen, lines), look["style"] == "table"
     merged = "kid" in look["cols"]  # then all kids share one list
     across = 2 if narrow(look, screen) else 1
-    for shown in range(len(tests), -1, -1):
-        groups = [("", tests[:shown])] if merged else [
-            (kid["name"], [test for test in tests[:shown] if test["kid"] == kid["id"]]) for kid in kids]
+    moves, limit = moves_of(look, screen), screen[1] - FOOTER
+    _, title, line_height = title_lines(look, screen)
+    # there is always room for one test and the "+ more" line
+    lowest = limit - (0 if merged else NAME_HEIGHT) - (header + 2) * row
+    farthest = screen[0] - EDGE - KID_WIDTH
+    right, down = moves.get("all", (0, 0))
+    right = between(right, 4 - EDGE, farthest - EDGE - 392 * (across - 1))
+    usual = TOP + (len(title) * line_height + 8 if title else 0)
+    top = between(usual + down, 4, lowest)
+    shared = (right, top - usual)
+    kept = list(tests)
+    while True:
+        groups = [("all", kept)] if merged else [
+            (kid["id"], [test for test in kept if test["kid"] == kid["id"]]) for kid in kids]
         groups = [group for group in groups if group[1]]
-        placed, y = [], 10
+        placed, y, end, full = [], top, top, []
+        more = len(tests) - len(kept)
         for first in range(0, len(groups), across):
             if first:
                 y += KID_GAPS[look["gap"]]
             pair = groups[first:first + across]
-            placed += [(name, theirs, 16 + 392 * number, y) for number, (name, theirs) in enumerate(pair)]
-            y += max((NAME_HEIGHT if name else 0) + (title + len(theirs)) * row for name, theirs in pair)
-        more = len(tests) - shown
-        if y + (row if more else 0) <= screen[1] - FOOTER:
-            return placed, more, y
+            heights = [(0 if merged else NAME_HEIGHT) + (header + len(theirs)) * row for _, theirs in pair]
+            for number, (key, theirs) in enumerate(pair):
+                own = (0, 0) if merged else moves.get(str(key), (0, 0))
+                own_y = between(y + own[1], 4, lowest) if own[1] else y
+                x = EDGE + 392 * number + right
+                own_x = between(x + own[0], 4, farthest)
+                placed.append((key, theirs, own_x, own_y, shared if merged else (own_x - x, own_y - y)))
+                end = max(end, own_y + heights[number])
+                if own[1] and own_y + heights[number] + (row if more else 0) > limit:
+                    full += theirs
+            y += max(heights)  # a kid that is moved keeps its place in the order, so the others stay
+        if end + (row if more else 0) <= limit:
+            return placed, more, end, shared
+        # a kid that was moved too low loses its own latest test, not one of another kid
+        kept.remove(full[-1] if full else kept[-1])
 
 
 def row_height(look, screen=LANDSCAPE, lines=1):
@@ -1005,12 +1065,23 @@ def shortened(text, font, width):
 
 
 def draw_tests(draw, kids, tests, look, screen):
-    tests = upcoming_tests(tests)
+    """Returns what the page needs to move the parts: {"title", "all" or kid number: (box, place)}."""
+    look, tests, parts = TESTS_LOOK | look, upcoming_tests(tests), {}
+    moves = moves_of(look, screen)
+    title_font, title, line_height = title_lines(look, screen)
+    if title:
+        width, height = math.ceil(max(width_of(line, title_font) for line in title)), len(title) * line_height
+        right, down = moves.get("title", (0, 0))
+        x = between(EDGE + right, 4, max(EDGE, screen[0] - EDGE - width))
+        y = between(TOP + down, 4, screen[1] - FOOTER - height)
+        for number, line in enumerate(title):
+            draw.text((x, y + (number + 0.5) * line_height), line, font=title_font, fill=0, anchor="lm")
+        parts["title"] = (x, y, width, height), (x - EDGE, y - TOP)
     if not tests:
         text = "No upcoming tests"
         draw.text((screen[0] // 2, 220), text, font=fitted(text, 48, screen[0] - 32), fill=0, anchor="mm")
-        return
-    table, total, font = look["style"] == "table", screen[0] - 32, load_font(24)
+        return parts
+    table, total, font = look["style"] == "table", screen[0] - 2 * EDGE, load_font(24)
     if narrow(look, screen):
         total, font = 376, load_font(20)
     names, pad = {kid["id"]: kid["name"] for kid in kids}, 8
@@ -1023,26 +1094,33 @@ def draw_tests(draw, kids, tests, look, screen):
     if screen == PORTRAIT and sum(map(wanted, look["cols"])) > total:  # day on one line, the long texts below it
         short = [column for column in look["cols"] if column in ("date", "days")]
         lines = [line for line in (short, [column for column in look["cols"] if column not in short]) if line]
-    widths = [column_widths([wanted(column) for column in line], line, total) for line in lines]
-    if len(lines) == 2 and min(map(len, lines)) > 1:  # the second columns start at the same place
-        start = max(line[0] for line in widths)
-        for line in widths:
-            line[1] = min(line[1], total - start - sum(line[2:]))
-            line[0] = start
-    if table:
-        for line in widths:
-            line[-1] += total - sum(line)
-    placed, more, end = place_tests(kids, tests, look, screen, len(lines))
+    wishes = [[wanted(column) for column in line] for line in lines]
+
+    def share(total):
+        widths = [column_widths(wish, line, total) for wish, line in zip(wishes, lines)]
+        if len(lines) == 2 and min(map(len, lines)) > 1:  # the second columns start at the same place
+            start = max(line[0] for line in widths)
+            for line in widths:
+                line[1] = min(line[1], total - start - sum(line[2:]))
+                line[0] = start
+        if table:
+            for line in widths:
+                line[-1] += total - sum(line)
+        return widths
+
+    placed, more, end, shared = place_tests(kids, tests, look, screen, len(lines))
     row = row_height(look, screen, len(lines))
     first = row_height(look, screen) // 2 + 1  # middle of the first line
 
     def write(x, y, text, font, width):
         draw.text((x, y), shortened(text, font, width), font=font, fill=0, anchor="lm")
 
-    for name, theirs, left, y in placed:
-        right = left + total - 1
-        if name:
-            write(left, y + 17, name, load_font(30), total)
+    parts["all"] = None, shared
+    for key, theirs, left, y, move in placed:
+        width_here, start = min(total, screen[0] - EDGE - left), y  # narrower when it is moved to the right
+        widths, right = share(width_here), left + width_here - 1
+        if key != "all":
+            write(left, y + 17, names[key], load_font(30), width_here)
             y += NAME_HEIGHT
             if not table:
                 draw.line((left, y - 3, right, y - 3), fill=0)
@@ -1062,8 +1140,10 @@ def draw_tests(draw, kids, tests, look, screen):
             inner = [left + sum(widths[0][:number]) for number in range(1, len(widths[0]))] if len(lines) == 1 else []
             for x in [left, *inner, right]:
                 draw.line((x, top, x, y), fill=0)
+        parts[str(key)] = (left, start, width_here, y - start), move
     if more:
-        write(24, end + first, f"+{more} more", font, 444)
+        write(min(left for _, _, left, *_ in placed) + 8, end + first, f"+{more} more", font, KID_WIDTH - 8)
+    return parts
 
 
 def line_order(line):
@@ -1300,9 +1380,14 @@ def preview(data):
         photos = picture_numbers(db)
     slide = check_slide(data["slide"], photos, screen_size(portrait))
     get_ready(slide)
+    screen = screen_size(portrait)
+    parts = draw_tests(ImageDraw.Draw(Image.new("1", screen)), kids, tests, slide["look"], screen) if slide["type"] == "tests" else {}
+    boxes = {key: (x + width / 2, y + height / 2, width, height) for key, (box, _) in parts.items() if box
+             for x, y, width, height in [box]}
     return {"png": base64.b64encode(to_png(render(slide, kids, tests, portrait))).decode(),
             "directions": directions(stored_board(stop_of(slide))[1], first_track(stop_of(slide))) if stop_of(slide) else [],
-            "boxes": {item["id"]: item_box(item, screen_size(portrait)) for item in slide.get("items", [])}}
+            "moves": {key: move for key, (_, move) in parts.items()},
+            "boxes": boxes | {item["id"]: item_box(item, screen) for item in slide.get("items", [])}}
 
 
 def to_png(image):
