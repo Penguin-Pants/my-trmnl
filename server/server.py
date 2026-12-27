@@ -3,6 +3,7 @@ import io
 import json
 import math
 import os
+import re
 import sqlite3
 import threading
 import time
@@ -41,6 +42,15 @@ TESTS_LOOK = {"style": "list", "gap": "Medium", "rows": "Normal", "side": False,
 WEATHER_VIEWS = ("full", "hours", "simple")
 WEATHER_FACTS = ("feels", "rain", "wind", "sun")
 WEATHER_LOOK = {"view": "full", "show": list(WEATHER_FACTS)}
+DEPARTURE_VIEWS = ("rows", "list")
+DEPARTURES_LOOK = {"view": "rows", "stop": None, "lines": []}
+VVS = "https://www3.vvs.de/mngvvs/"  # the VVS timetable service, no key needed
+VVS_FRESH = 60  # a newer answer is not asked for again
+VVS_PAUSE = 20  # after a failure
+VVS_WAIT = 3  # the device gives up after about 5 seconds
+VVS_SPARE_AGE = 30 * 60  # the spare times, for when VVS does not answer, are never much older than this
+VVS_LATE = 5 * 60  # from then on the slide shows the time of the data
+MAX_DEPARTURES, MAX_DIRECTIONS = 100, 100
 SYMBOLS = "★♥☺☀☁☂❄⚡☾✿♪☕✈☎✉✏✂⌂⚑♛✓✗⚠⚙→←↑↓"  # all are in DejaVu Sans; page.html has the same list
 WEATHER_MAX_AGE = 30 * 60  # about 48 requests a day
 WEATHER_LATE = 2 * 60 * 60  # from then on the slide shows the time of the data
@@ -53,6 +63,8 @@ WEATHER_CODES = {  # WMO codes, from the Open-Meteo documentation
     80: "Light showers", 81: "Showers", 82: "Heavy showers", 85: "Snow showers", 86: "Snow showers",
     95: "Thunderstorm", 96: "Thunderstorm, hail", 97: "Heavy thunderstorm", 99: "Thunderstorm, hail"}
 weather_wanted = threading.Event()  # set after a save, so a new weather slide does not wait
+board_lock = threading.Lock()
+board_tried = {}  # stop -> time of the last failure
 weather_lock = threading.Lock()  # so an old city's forecast cannot overwrite a new one
 SIZES = {"small": 32, "medium": 48, "large": 80, "huge": 130}
 MIN_FONT = 16
@@ -80,6 +92,7 @@ def connect():
     db.execute("CREATE TABLE IF NOT EXISTS tests (id INTEGER PRIMARY KEY AUTOINCREMENT, kid INTEGER,"
                " subject TEXT, date TEXT, note TEXT)")
     db.execute("CREATE TABLE IF NOT EXISTS slides (id INTEGER PRIMARY KEY, place INTEGER, data TEXT)")
+    db.execute("CREATE TABLE IF NOT EXISTS boards (stop TEXT PRIMARY KEY, fetched REAL, data TEXT)")
     if not db.execute("SELECT 1 FROM settings WHERE key = 'version'").fetchone():
         migrate(db)
     return db
@@ -205,8 +218,28 @@ def check_item(data):
     return item
 
 
+def check_departures(look):
+    stop = look["stop"]
+    if stop is not None:
+        stop = {"id": check_stop(stop["id"]), "name": clean(stop["name"], 100, "The stop name")}
+    if not isinstance(look["lines"], list) or len(look["lines"]) > MAX_DIRECTIONS:
+        raise Refused("There are too many directions.")
+    lines = [{"line": clean(entry["line"], 10, "The line"), "to": clean(entry["to"], 100, "The direction"),
+              "text": clean(entry["text"], 60, "The direction text", empty=True), "show": entry["show"] is True}
+             for entry in look["lines"]]
+    if len({(entry["line"], entry["to"]) for entry in lines}) != len(lines):
+        raise Refused("The page sent the same direction twice. Reload the page.")
+    return {"view": one_of(look["view"], DEPARTURE_VIEWS), "stop": stop, "lines": lines}
+
+
+def check_stop(number):
+    if not isinstance(number, str) or not re.fullmatch(r"[A-Za-z0-9:_.-]{1,60}", number):
+        raise Refused("The stop is not valid. Search for it again.")
+    return number
+
+
 def check_slide(data, photos):
-    kind = one_of(data["type"], ("free", "weather", "tests"))
+    kind = one_of(data["type"], ("free", "weather", "tests", "departures"))
     slide = {"id": whole(data["id"], 1, MAX_ID), "type": kind, "hidden": data["hidden"] is True}
     if kind == "free":
         photo = data["photo"]
@@ -217,6 +250,8 @@ def check_slide(data, photos):
         return slide | {"photo": photo, "crop": whole(data["crop"], 0, 100),
                         "items": unique([check_item(item) for item in data["items"]])}
     look = data["look"]
+    if kind == "departures":
+        return slide | {"look": check_departures(look)}
     if kind == "weather":
         return slide | {"look": {"view": one_of(look["view"], WEATHER_VIEWS),
                                  "show": some_of(look["show"], WEATHER_FACTS)}}
@@ -488,10 +523,106 @@ def refresh_weather():
         store(forecast=json.dumps(forecast), fetched=str(time.time()))
 
 
+def find_stops(data):
+    """Stops for a name, best match first."""
+    name = clean(data["name"], 80, "The stop name")
+    query = urlencode({"outputFormat": "rapidJSON", "locationServerActive": 1, "type_sf": "stop", "name_sf": name})
+    try:
+        found = [place for place in fetch_json(f"{VVS}XML_STOPFINDER_REQUEST?{query}").get("locations") or []
+                 if place.get("type") == "stop" and re.fullmatch(r"[A-Za-z0-9:_.-]{1,60}", str(place.get("id")))]
+        found.sort(key=lambda place: (not place.get("isBest"), -(place.get("matchQuality") or 0)))
+        stops = [{"id": place["id"], "name": " ".join(place["name"].split())[:100],
+                  "short": " ".join((place.get("disassembledName") or place["name"]).split())[:100]}
+                 for place in found[:10]]
+    except (*WEATHER_ERRORS, AttributeError) as error:
+        print(f"stops: {type(error).__name__}", flush=True)  # no address: it holds the name of the stop
+        raise Refused("VVS did not answer. Try again later.") from None
+    if not stops:
+        raise Refused("No stop was found.")
+    return {"stops": stops}
+
+
+def parse_departures(data):
+    """[planned time, expected time, line, direction] of each U-Bahn. Raises if the answer has another shape."""
+    events = data.get("stopEvents")
+    if events is None:
+        if any(message.get("type") == "error" for message in data.get("systemMessages") or []):
+            raise ValueError("VVS reports an error")
+        events = []
+
+    def seconds(text):
+        moment = datetime.fromisoformat(text)
+        return int((moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)).timestamp())
+
+    departures = []
+    for event in events:
+        ride = event["transportation"]
+        names = " ".join(str(ride.get(key) or "") for key in ("number", "disassembledName", "name"))
+        line = re.search(r"\bU\d{1,3}[A-Z]?\b", names)  # buses and trains have other names
+        cancelled = event.get("isCancelled") or "CANCELLED" in str(event.get("realtimeStatus"))
+        to = " ".join(str((ride.get("destination") or {}).get("name") or "").split())[:100]
+        if line and to and not cancelled:
+            planned = seconds(event["departureTimePlanned"])
+            expected = event.get("departureTimeEstimated")
+            departures.append([planned, seconds(expected) if expected else planned, line[0], to])
+    return sorted(departures, key=lambda departure: departure[1])
+
+
+def stored_board(stop):
+    """(time of the answer, departures). The time is 0 if VVS never answered for this stop."""
+    with closing(connect()) as db:
+        row = db.execute("SELECT fetched, data FROM boards WHERE stop = ?", (stop,)).fetchone()
+    return (row[0], json.loads(row[1])) if row else (0, [])
+
+
+def refresh_board(stop, age=VVS_FRESH):
+    """Ask VVS for the departures if the stored ones are older than "age". On failure the old ones stay."""
+    with board_lock:
+        if time.time() - stored_board(stop)[0] < age or time.time() - board_tried.get(stop, 0) < VVS_PAUSE:
+            return
+        query = urlencode({
+            "outputFormat": "rapidJSON", "locationServerActive": 1, "stateless": 1, "mode": "direct",
+            "type_dm": "any", "name_dm": stop, "useRealtime": 1, "limit": MAX_DEPARTURES,
+            # 2 underground, 3 city rail, 4 tram: otherwise buses fill the answer
+            "includedMeans": "checkbox", "inclMOT_2": 1, "inclMOT_3": 1, "inclMOT_4": 1})
+        try:
+            departures = parse_departures(fetch_json(f"{VVS}XML_DM_REQUEST?{query}"))
+        except (*WEATHER_ERRORS, AttributeError) as error:
+            board_tried[stop] = time.time()
+            print(f"departures: {type(error).__name__}", flush=True)  # no address: it holds the stop
+            return
+        with closing(connect()) as db, db:
+            db.execute("INSERT OR REPLACE INTO boards VALUES (?, ?, ?)", (stop, time.time(), json.dumps(departures)))
+
+
+def stop_of(slide):
+    return slide["type"] == "departures" and slide["look"]["stop"] and slide["look"]["stop"]["id"]
+
+
+def get_ready(slide):
+    """Get new departures for a slide that is about to be shown, but never let the device wait too long."""
+    if stop_of(slide):
+        worker = threading.Thread(target=refresh_board, args=(stop_of(slide),), daemon=True)
+        worker.start()
+        worker.join(VVS_WAIT)  # a late answer is stored for the next time
+
+
+def refresh_boards():
+    """Keep spare departures for when VVS does not answer, and forget the stops that no slide uses."""
+    slides = document()["slides"]
+    used = {stop_of(slide) for slide in slides if stop_of(slide)}
+    with closing(connect()) as db, db:
+        for stop, in db.execute("SELECT stop FROM boards WHERE fetched < ?", (time.time() - 3600,)).fetchall():
+            if stop not in used:
+                db.execute("DELETE FROM boards WHERE stop = ?", (stop,))
+    for stop in {stop_of(slide) for slide in slides if stop_of(slide) and not slide["hidden"]}:
+        refresh_board(stop, VVS_SPARE_AGE)
+
+
 def background_work():
     # in the background, so the device never waits for the internet
     while True:
-        for job in (refresh_weather, remove_unused_pictures):
+        for job in (refresh_weather, refresh_boards, remove_unused_pictures):
             try:
                 job()
             except Exception as error:  # the thread must survive, for example a locked database
@@ -830,6 +961,84 @@ def draw_tests(draw, kids, tests, look):
         write(24, end + row // 2 + 1, f"+{more} more", font, 444)
 
 
+def line_order(line):
+    return int(re.search(r"\d+", line)[0]), line
+
+
+def directions(departures):
+    """Every line and direction of the stop, for the page."""
+    return sorted({(line, to) for _, _, line, to in departures}, key=lambda pair: (line_order(pair[0]), pair[1]))
+
+
+def draw_departures(draw, look):
+    if not look["stop"]:
+        draw.text((400, 220), "Choose a stop", font=load_font(48), fill=0, anchor="mm")
+        return
+    fetched, departures = stored_board(look["stop"]["id"])
+    now, own = time.time(), {(entry["line"], entry["to"]): entry for entry in look["lines"]}
+    coming = []
+    for planned, expected, line, to in departures:
+        entry = own.get((line, to), {"show": True, "text": ""})
+        if expected >= now - 30 and entry["show"]:
+            coming.append((planned, expected, line, entry["text"] or to))
+
+    def clock(planned, expected):
+        late = round((expected - planned) / 60)
+        return datetime.fromtimestamp(planned).strftime("%H:%M"), f"{late:+d}" if late else ""
+
+    def badge(y, x, line):
+        draw.rounded_rectangle((x, y - 17, x + 66, y + 17), 6, fill=0)
+        draw.text((x + 33, y + 1), line, font=fitted(line, 24, 58), fill=1, anchor="mm")
+
+    def write(x, y, text, size, width):
+        font = load_font(size)
+        draw.text((x, y), shortened(text, font, width), font=font, fill=0, anchor="lm")
+
+    remarks = []
+    if fetched and now - fetched > VVS_LATE:
+        remarks.append(datetime.fromtimestamp(fetched).strftime("as of %H:%M" if now - fetched < 12 * 3600
+                                                                else "as of %d.%m. %H:%M"))
+    if look["view"] == "rows":
+        groups = {}
+        for planned, expected, line, text in coming:  # the same text for two directions puts them in one row
+            groups.setdefault((line, text), []).append((planned, expected))
+        names = sorted(groups, key=lambda pair: (line_order(pair[0]), pair[1]))
+        if len(names) > 6:
+            remarks.insert(0, f"+{len(names) - 6} more directions")
+        names = names[:6]
+        height = min(96, 396 // max(1, len(names)))
+        for number, (line, text) in enumerate(names):
+            top = 64 + number * height
+            if number:
+                draw.line((16, top, 783, top), fill=0)
+            badge(top + height // 4 + 2, 16, line)
+            write(96, top + height // 4 + 2, text, 28, 688)
+            for place, (planned, expected) in enumerate(groups[line, text][:6]):
+                x, y = 16 + place * 130, top + height * 3 // 4
+                time_text, late = clock(planned, expected)
+                write(x, y, time_text, 26, 90)
+                write(x + 80, y + 2, late, 18, 48)
+    else:
+        for number, (planned, expected, line, text) in enumerate(coming[:8]):
+            y = 88 + number * 48
+            if number:
+                draw.line((16, y - 24, 783, y - 24), fill=0)
+            time_text, late = clock(planned, expected)
+            write(16, y, time_text, 32, 100)
+            write(116, y + 2, late, 22, 52)
+            badge(y, 176, line)
+            write(258, y, text, 32, 526)
+    if not coming:
+        draw.text((400, 220), "No departures found" if fetched else "No answer from VVS", font=load_font(40), fill=0,
+                  anchor="mm")
+    remark = ", ".join(remarks)
+    room = 768 - (width_of(remark, load_font(20)) + 24 if remark else 0)
+    draw.text((784, 32), remark, font=load_font(20), fill=0, anchor="rm")
+    draw.text((16, 32), shortened(look["stop"]["name"], fitted(look["stop"]["name"], 36, room), room),
+              font=fitted(look["stop"]["name"], 36, room), fill=0, anchor="lm")
+    draw.rectangle((16, 60, 783, 61), fill=0)
+
+
 def ink(symbol, font):
     """The box of the black dots. getbbox also counts the empty space beside them."""
     mask, (across, down) = font.getmask2(symbol, mode="1")
@@ -885,6 +1094,8 @@ def render(slide, kids, tests):
         draw_weather(image, draw, settings, slide["look"])
     elif slide["type"] == "tests":
         draw_tests(draw, kids, tests, slide["look"])
+    elif slide["type"] == "departures":
+        draw_departures(draw, slide["look"])
     else:
         draw_free(image, draw, slide)
 
@@ -904,7 +1115,9 @@ def preview(data):
     with closing(connect()) as db:
         photos = picture_numbers(db)
     slide = check_slide(data["slide"], photos)
+    get_ready(slide)
     return {"png": base64.b64encode(to_png(render(slide, kids, tests))).decode(),
+            "directions": directions(stored_board(stop_of(slide))[1]) if stop_of(slide) else [],
             "boxes": {item["id"]: item_box(item) for item in slide.get("items", [])}}
 
 
@@ -955,6 +1168,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_error(404)
                 return
             slide = slide or select(True)[0]  # what the next timed update shows
+            get_ready(slide)
             self.reply("image/png", to_png(render(slide, doc["kids"], doc["tests"])))
         elif url.path == "/image.raw":
             # store first, so a low battery warning is already in this image
@@ -964,6 +1178,7 @@ class Handler(BaseHTTPRequestHandler):
             slide, place = select(wake in ("timer", "button"))
             if wake in ("timer", "button", "power"):  # other requests change nothing
                 store(slide=str(slide["id"]), spot=str(place))
+            get_ready(slide)
             doc = document()
             # tobytes() is already the panel format: MSB first, 1 = white
             self.reply("application/octet-stream", render(slide, doc["kids"], doc["tests"]).tobytes(),
@@ -972,7 +1187,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(404)
 
     def do_POST(self):
-        actions = {"/save": save, "/preview": preview, "/city": set_city, "/upload": add_picture}
+        actions = {"/save": save, "/preview": preview, "/city": set_city, "/stops": find_stops, "/upload": add_picture}
         if self.path not in actions:
             self.answer({"error": "Unknown address."}, 404)
             return

@@ -19,7 +19,7 @@ from PIL import Image
 
 import server
 
-TESTS_LOOK, WEATHER_LOOK = server.TESTS_LOOK, server.WEATHER_LOOK
+TESTS_LOOK, WEATHER_LOOK, DEPARTURES_LOOK = server.TESTS_LOOK, server.WEATHER_LOOK, server.DEPARTURES_LOOK
 
 
 def hours_from(start, count):
@@ -45,7 +45,28 @@ CITY = {"results": [{"name": "Tübingen", "admin1": "Baden-Württemberg", "count
                      "latitude": 48.52, "longitude": 9.06}]}
 
 
+# shape of the VVS answers, from the EFA JSON documentation. The stop and the lines are invented.
+STOP = {"id": "de:00000:1", "name": "Musterplatz"}
+STOPS = {"locations": [
+    {"id": "de:00000:2", "name": "Musterstadt, Musterweg", "type": "stop", "matchQuality": 500},
+    {"id": "de:00000:1", "name": "Musterstadt, Musterplatz", "disassembledName": "Musterplatz", "type": "stop",
+     "matchQuality": 900, "isBest": True},
+    {"id": "street:1", "name": "Musterstraße", "type": "street", "matchQuality": 950}]}
+
+
+def ride(minutes, line="U92", to="Messe", late=None, **changes):
+    def moment(more):
+        return (datetime.now(timezone.utc) + timedelta(minutes=more, seconds=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    event = {"departureTimePlanned": moment(minutes),
+             "transportation": {"name": f"Stadtbahn {line}", "number": line, "destination": {"name": to}}}
+    return event | ({} if late is None else {"departureTimeEstimated": moment(minutes + late)}) | changes
+
+
 def fake_fetch(url):
+    if "XML_STOPFINDER" in url:
+        return STOPS
+    if "XML_DM" in url:
+        return {"stopEvents": [ride(5), ride(15), ride(8, "U91", "Nordstadt", late=3)]}
     return CITY if "geocoding" in url else FORECAST
 
 
@@ -77,6 +98,7 @@ class ServerTest(unittest.TestCase):
         patcher = unittest.mock.patch.object(server, "fetch_json", side_effect=fake_fetch)
         self.web = patcher.start()  # tests never use the network
         self.addCleanup(patcher.stop)
+        server.board_tried.clear()
         # most tests start with one text slide
         self.save(slides=[self.text_slide(1)], kids=[], tests=[])
 
@@ -113,6 +135,9 @@ class ServerTest(unittest.TestCase):
 
     def weather_slide(self, number=9, hidden=False, **look):
         return {"id": number, "type": "weather", "hidden": hidden, "look": WEATHER_LOOK | look}
+
+    def departures_slide(self, number=7, hidden=False, **look):
+        return {"id": number, "type": "departures", "hidden": hidden, "look": DEPARTURES_LOOK | {"stop": STOP} | look}
 
     def school_data(self, count=1, kids=1, **changes):
         names = [{"id": number, "name": f"Kid {number}"} for number in range(1, kids + 1)]
@@ -591,6 +616,118 @@ class ServerTest(unittest.TestCase):
         columns = ["date", "subject", "days", "note"]
         self.assertEqual(server.column_widths([130, 300, 110, 500], columns, 768), [130, 264, 110, 264])
         self.assertEqual(sum(server.column_widths([300, 60, 300, 60], columns, 376)), 376)
+
+    # ---- U-Bahn departures
+
+    def board(self, *events, age=0):
+        """Store these departures as an answer that is "age" seconds old."""
+        with closing(server.connect()) as db, db:
+            db.execute("INSERT OR REPLACE INTO boards VALUES (?, ?, ?)",
+                       (STOP["id"], time.time() - age, json.dumps(server.parse_departures({"stopEvents": list(events)}))))
+
+    def words(self, slide):
+        """Every text that is drawn on the slide."""
+        texts, draw_text = [], server.ImageDraw.ImageDraw.text
+
+        def spy(draw, place, text, *args, **options):
+            texts.append(text)
+            return draw_text(draw, place, text, *args, **options)
+        with unittest.mock.patch.object(server.ImageDraw.ImageDraw, "text", spy):
+            self.draw(slide)
+        return texts
+
+    def test_device_gets_new_departures_and_preview_is_the_same(self):
+        self.save(slides=[self.text_slide(1), self.departures_slide()])
+        raw = self.fetch("/image.raw", {"X-Wake": "timer"})[1]
+        self.assertGreater(server.stored_board(STOP["id"])[0], 0)
+        calls = self.web.call_count
+        shown = self.post("/preview", server.document() | {"slide": self.departures_slide()})
+        picture = Image.open(io.BytesIO(base64.b64decode(shown["png"]))).convert("1").tobytes()
+        self.assertEqual(picture[: 460 * 100], raw[: 460 * 100])  # the footer has the minute
+        self.assertEqual(shown["directions"], [["U91", "Nordstadt"], ["U92", "Messe"]])
+        self.assertEqual(self.web.call_count, calls)  # one minute is new enough
+
+    def test_vvs_failure_keeps_the_old_departures(self):
+        self.board(ride(5), age=600)
+        for problem in (OSError(), [{}], [None], [{"systemMessages": [{"type": "error"}]}], [{"stopEvents": [{}]}]):
+            server.board_tried.clear()
+            self.web.side_effect = problem
+            server.refresh_board(STOP["id"])
+            self.assertEqual(len(server.stored_board(STOP["id"])[1]), 0 if problem == [{}] else 1, problem)
+            self.board(ride(5), age=600)
+        texts = self.words(self.departures_slide())
+        self.assertTrue(any(text.startswith("as of ") for text in texts))
+        self.assertIn("Messe", texts)
+        calls = self.web.call_count
+        server.refresh_board(STOP["id"])
+        self.assertEqual(self.web.call_count, calls)  # a pause after a failure
+
+    def test_a_slow_answer_does_not_hold_the_device(self):
+        done = threading.Event()
+        self.addCleanup(done.set)
+        self.web.side_effect = lambda url: done.wait(10) and {"stopEvents": []}
+        with unittest.mock.patch.object(server, "VVS_WAIT", 0.1):
+            start = time.time()
+            server.get_ready(self.departures_slide())
+        self.assertLess(time.time() - start, 2)
+        done.set()
+        with server.board_lock:
+            pass  # the late answer is stored before the database goes away
+
+    def test_only_running_u_bahns_are_kept(self):
+        rides = server.parse_departures({"stopEvents": [
+            ride(9, late=2), ride(3, isCancelled=True), ride(4, realtimeStatus=["TRIP_CANCELLED"]),
+            ride(1, "42"), ride(2, "S1"), ride(7, "U91", "Nordstadt")]})
+        self.assertEqual([(line, to) for _, _, line, to in rides], [("U91", "Nordstadt"), ("U92", "Messe")])
+        self.assertEqual(rides[1][1] - rides[1][0], 120)
+
+    def test_own_direction_text_and_hidden_directions(self):
+        self.board(ride(-5), ride(5, late=3), ride(9, "U91", "Nordstadt"))
+        own = [{"line": "U92", "to": "Messe", "text": "Messe (über Hbf)", "show": True},
+               {"line": "U91", "to": "Nordstadt", "text": "", "show": False}]
+        for view in server.DEPARTURE_VIEWS:
+            texts = self.words(self.departures_slide(view=view))
+            self.assertTrue({"Messe", "Nordstadt", "U91", "+3"} <= set(texts), texts)
+            texts = self.words(self.departures_slide(view=view, lines=own))
+            self.assertIn("Messe (über Hbf)", texts)
+            self.assertFalse({"Messe", "Nordstadt", "U91"} & set(texts), texts)
+            self.assertEqual(sum(bool(re.fullmatch(r"\d\d:\d\d", text)) for text in texts), 1)  # the past one is gone
+        self.save(slides=[self.departures_slide(lines=own)])
+        self.assertEqual(server.document()["slides"][0]["look"]["lines"], own)
+
+    def test_every_departures_slide_stays_on_the_screen(self):
+        full = [ride(number, f"U{90 + number % 9}", "Sehr lange Richtung " * 4, late=number) for number in range(1, 90)]
+        for events, age in (([], 0), (full, 0), (full[:4], 600), (full[:1], 100000)):
+            self.board(*events, age=age)
+            for view in server.DEPARTURE_VIEWS:
+                image = self.draw(self.departures_slide(view=view, stop=STOP | {"name": "Sehr langer Name " * 5}))
+                left, top, right, bottom = server.ImageOps.invert(image.crop((0, 0, 800, 462)).convert("L")).getbbox()
+                self.assertTrue(left >= 14 and right <= 786 and top >= 5 and bottom <= 460, (left, top, right, bottom))
+        self.assertIn("Choose a stop", self.words(self.departures_slide(stop=None)))
+
+    def test_stop_search(self):
+        found = self.post("/stops", {"name": "Musterplatz"})["stops"]
+        self.assertEqual([stop["id"] for stop in found], ["de:00000:1", "de:00000:2"])
+        self.assertEqual(found[0]["short"], "Musterplatz")
+        self.web.side_effect = [{"locations": []}, OSError(), [None]]
+        self.assertIn("No stop", self.refused(400, "/stops", {"name": "x"}))
+        self.assertIn("did not answer", self.refused(400, "/stops", {"name": "x"}))
+        self.assertIn("did not answer", self.refused(400, "/stops", {"name": "x"}))
+
+    def test_bad_departures_input_is_refused(self):
+        entry = {"line": "U92", "to": "Messe", "text": "", "show": True}
+        for look in ({"stop": {"id": "a&b=c", "name": "x"}}, {"stop": {"id": "a", "name": ""}}, {"view": "x"},
+                     {"lines": [entry, entry]}, {"lines": [entry | {"text": "x" * 61}]}, {"lines": [entry] * 101}):
+            self.refused_save(slides=[self.departures_slide(**look)])
+
+    def test_spare_departures_and_forgotten_stops(self):
+        self.save(slides=[self.text_slide(1), self.departures_slide()])
+        server.refresh_boards()
+        self.assertGreater(server.stored_board(STOP["id"])[0], 0)
+        self.save(slides=[self.text_slide(1)])
+        self.board(ride(5), age=4000)
+        server.refresh_boards()
+        self.assertEqual(server.stored_board(STOP["id"]), (0, []))
 
     def test_unknown_path_is_404(self):
         for path in ("/nope", "/preview.png?slide=99", "/preview.png?slide=x"):
