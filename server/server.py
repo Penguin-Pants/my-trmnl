@@ -263,12 +263,12 @@ def check_slides(data, photos):
 
 
 def save(data):
-    """Store the whole document, or nothing. Returns False if another page saved first."""
+    """Store the whole document, or nothing. Returns the new version, or None if another page saved first."""
     with closing(connect()) as db, db:
         db.execute("BEGIN IMMEDIATE")  # check and write in one step
         version = int(db.execute("SELECT value FROM settings WHERE key = 'version'").fetchone()[0])
         if whole(data["version"], 0, MAX_ID) != version:
-            return False
+            return None
         minutes = whole(data["minutes"], 1, 1440)
         kids, tests = check_school(data)
         slides = check_slides(data, picture_numbers(db))
@@ -284,7 +284,7 @@ def save(data):
         db.executemany("INSERT OR REPLACE INTO settings VALUES (?, ?)",
                        [("minutes", str(minutes)), ("version", str(version + 1))])
     weather_wanted.set()
-    return True
+    return version + 1
 
 
 def state():
@@ -1002,12 +1002,13 @@ class Handler(BaseHTTPRequestHandler):
             print(f"{self.path}: {type(error).__name__}", flush=True)  # no content: it can hold names
             self.answer({"error": "The page sent something unexpected. Reload the page."}, 400)
             return
-        if result is False:
-            self.answer({"error": "Changed on another device."}, 409)
-        elif result is True:
-            self.answer(state())
-        else:
+        if self.path != "/save":
             self.answer(result)
+        elif result is None:
+            self.answer({"error": "Changed on another device."}, 409)
+        else:
+            # state() can already see a later save of another page: with its version, this page would overwrite it
+            self.answer(state() | {"version": result})
 
 
 def make_server(port):

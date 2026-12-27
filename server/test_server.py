@@ -318,6 +318,19 @@ class ServerTest(unittest.TestCase):
         self.refused(409, "/save", second | {"minutes": 20})
         self.assertEqual(server.document()["minutes"], 10)
 
+    def test_answer_names_the_version_of_its_own_save(self):
+        real_state, first = server.state, server.document()
+
+        def other_page_saves_in_between():
+            self.assertTrue(server.save(server.document() | {"minutes": 20}))
+            return real_state()
+
+        with unittest.mock.patch.object(server, "state", other_page_saves_in_between):
+            answer = self.post("/save", first | {"minutes": 10})
+        self.assertEqual(answer["version"], first["version"] + 1)
+        self.refused(409, "/save", first | {"minutes": 30, "version": answer["version"]})
+        self.assertEqual(server.document()["minutes"], 20)
+
     def test_other_websites_cannot_save(self):
         evil = {"Origin": "http://evil.example"}
         for path in ("/save", "/preview", "/city", "/upload"):
