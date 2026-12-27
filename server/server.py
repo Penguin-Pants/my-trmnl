@@ -1,12 +1,14 @@
-import html
+import base64
 import io
 import json
+import math
 import os
 import sqlite3
 import threading
 import time
 from contextlib import closing
-from datetime import date, datetime
+from datetime import date, datetime, timedelta, timezone
+from functools import lru_cache
 from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -17,18 +19,31 @@ from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 PORT = 8080
 DB_PATH = os.environ.get("DB_PATH", "/data/trmnl.db")
+PAGE = Path(__file__).with_name("page.html").read_bytes()
 DEFAULTS = {"message": "Write a message on the web page.", "size": "medium", "minutes": "60",
             "battery": "", "seen": "",
+            # the old page kept its screens in these; now only migrate() reads them
             "text_on": "1", "text_pos": "1", "picture_on": "1", "picture_pos": "2",
             "weather_on": "1", "weather_pos": "3",
-            "tests_on": "1", "tests_pos": "4",
-            "current": "text", "picture": "0",  # what the device shows now
+            "tests_on": "1", "tests_pos": "4", "current": "text", "picture": "0",
+            "version": "0",  # goes up with every save, so two open pages cannot overwrite each other
+            "slide": "0", "spot": "0",  # what the device shows now: slide number and its place in the list
             "city": "Stuttgart", "place": "Stuttgart, Baden-Württemberg, Deutschland",
             "lat": "48.78232", "lon": "9.17702", "forecast": "", "fetched": "0"}
-SCREENS = {"text": "Message", "picture": "Pictures", "weather": "Weather", "tests": "School tests"}
-MAX_KIDS, MAX_TESTS = 8, 200
-ROW_HEIGHT, MAX_ROWS = 34, 12  # school test screen
+MAX_KIDS, MAX_TESTS, MAX_SLIDES, MAX_ITEMS = 8, 200, 60, 30
+MAX_ID = 2**53 - 1  # the largest whole number that a browser keeps exactly
+COLUMNS = {"date": "Date", "days": "Days left", "subject": "Subject", "note": "Note", "kid": "Kid"}
+KID_GAPS = {"None": 0, "Small": 12, "Medium": 24, "Large": 48}
+NAME_HEIGHT = 38  # name of a kid
+ROW_HEIGHTS = {"Tight": 28, "Normal": 34, "Wide": 44, "Extra wide": 56}
+TESTS_LOOK = {"style": "list", "gap": "Medium", "rows": "Normal", "side": False,
+              "cols": ["date", "days", "subject", "note"]}
+WEATHER_VIEWS = ("full", "hours", "simple")
+WEATHER_FACTS = ("feels", "rain", "wind", "sun")
+WEATHER_LOOK = {"view": "full", "show": list(WEATHER_FACTS)}
+SYMBOLS = "★♥☺☀☁☂❄⚡☾✿♪☕✈☎✉✏✂⌂⚑♛✓✗⚠⚙→←↑↓"  # all are in DejaVu Sans; page.html has the same list
 WEATHER_MAX_AGE = 30 * 60  # about 48 requests a day
+WEATHER_LATE = 2 * 60 * 60  # from then on the slide shows the time of the data
 WEATHER_EXPIRED = 24 * 60 * 60
 WEATHER_CODES = {  # WMO codes, from the Open-Meteo documentation
     0: "Clear", 1: "Mainly clear", 2: "Partly cloudy", 3: "Overcast", 45: "Fog", 48: "Rime fog",
@@ -37,16 +52,23 @@ WEATHER_CODES = {  # WMO codes, from the Open-Meteo documentation
     71: "Light snow", 73: "Snow", 75: "Heavy snow", 77: "Snow grains",
     80: "Light showers", 81: "Showers", 82: "Heavy showers", 85: "Snow showers", 86: "Snow showers",
     95: "Thunderstorm", 96: "Thunderstorm, hail", 97: "Heavy thunderstorm", 99: "Thunderstorm, hail"}
+weather_wanted = threading.Event()  # set after a save, so a new weather slide does not wait
 weather_lock = threading.Lock()  # so an old city's forecast cannot overwrite a new one
-SIZES = {"small": 32, "medium": 48, "large": 80}
+SIZES = {"small": 32, "medium": 48, "large": 80, "huge": 130}
 MIN_FONT = 16
-TEXT_WIDTH, TEXT_HEIGHT = 760, 420
+TEXT_WIDTH = 760
+BOTTOM = 460  # the "Updated" line is below this
 MAX_MESSAGE = 1000
-MAX_BODY = 16 * 1024
+MAX_BODY = 1024 * 1024
 MAX_UPLOAD = 20 * 1024 * 1024
 MAX_PIXELS = 50_000_000
-MAX_PICTURES = 50
+MAX_PICTURES = 200  # files, with those that Undo can still bring back
+PICTURE_GRACE = 24 * 60 * 60  # how long a removed picture stays for Undo
 LOW_BATTERY_VOLTS = 3.5  # estimate for a single LiPo cell, not measured on this device
+
+
+class Refused(ValueError):
+    """Bad input. The text is shown on the web page."""
 
 
 def connect():
@@ -57,82 +79,50 @@ def connect():
     db.execute("CREATE TABLE IF NOT EXISTS kids (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT)")
     db.execute("CREATE TABLE IF NOT EXISTS tests (id INTEGER PRIMARY KEY AUTOINCREMENT, kid INTEGER,"
                " subject TEXT, date TEXT, note TEXT)")
+    db.execute("CREATE TABLE IF NOT EXISTS slides (id INTEGER PRIMARY KEY, place INTEGER, data TEXT)")
+    if not db.execute("SELECT 1 FROM settings WHERE key = 'version'").fetchone():
+        migrate(db)
     return db
 
 
-def school():
-    """All kids as (number, name), and all tests sorted by date."""
-    with closing(connect()) as db:
-        db.row_factory = sqlite3.Row
-        kids = [tuple(row) for row in db.execute("SELECT id, name FROM kids ORDER BY id")]
-        tests = [dict(row) for row in db.execute("SELECT * FROM tests ORDER BY date, id")]
-    return kids, tests
+def migrate(db):
+    """Turn the screens of the old page into slides, once. The old settings stay as they are."""
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        if db.execute("SELECT 1 FROM settings WHERE key = 'version'").fetchone():
+            return  # another request was faster
+        old = DEFAULTS | dict(db.execute("SELECT key, value FROM settings"))
+        slides, shown = [], 0
+        for name in sorted(("text", "picture", "weather", "tests"), key=lambda name: int(old[name + "_pos"])):
+            hidden = old[name + "_on"] != "1"
+            if name == "text":
+                items = [{"id": 1, "kind": "text", "text": old["message"], "size": old["size"], "x": 400, "y": 220}]
+                new = [{"type": "free", "photo": None, "crop": 50, "items": items if old["message"] else []}]
+            elif name == "picture":
+                rows = db.execute("SELECT id, position FROM pictures ORDER BY id").fetchall()
+                new = [{"type": "free", "photo": number, "crop": crop, "items": []}
+                       for number, crop in rows if picture_path(number).exists()]
+            else:
+                new = [{"type": name, "look": WEATHER_LOOK if name == "weather" else TESTS_LOOK}]
+            for slide in new:
+                slides.append({"id": len(slides) + 1, **slide, "hidden": hidden})
+                if name == old["current"] and (name != "picture" or str(slide["photo"]) == old["picture"]):
+                    shown = len(slides) - 1
+        if all(slide["hidden"] for slide in slides):
+            slides[0]["hidden"] = False
+        write_slides(db, slides)
+        db.executemany("INSERT OR REPLACE INTO settings VALUES (?, ?)",
+                       [("version", "1"), ("slide", str(slides[shown]["id"])), ("spot", str(shown))])
 
 
-def upcoming_tests():
-    today = date.today().isoformat()
-    return [test for test in school()[1] if test["date"] >= today]
+def write_slides(db, slides):
+    db.execute("DELETE FROM slides")
+    db.executemany("INSERT INTO slides (id, place, data) VALUES (?, ?, ?)",
+                   [(slide["id"], place, json.dumps(slide)) for place, slide in enumerate(slides)])
 
 
-def clean(value, limit):
-    """One line of text, or ValueError. Pillow cannot measure text with line breaks."""
-    value = " ".join(value.split())
-    if len(value) > limit:
-        raise ValueError("too long")
-    return value
-
-
-def change_kid(body):
-    """Add a kid, or delete one with all their tests. False if the form is bad."""
-    try:
-        form = parse_qs(body.decode("ascii"), keep_blank_values=True, errors="strict")
-        action = form["action"][0]
-        kids = school()[0]
-        if action == "add":
-            name = clean(form["name"][0], 30)
-            if not name or len(kids) >= MAX_KIDS:
-                return False
-        else:
-            number = int(form["id"][0])
-            if action != "delete" or number not in dict(kids):
-                return False
-    except (KeyError, ValueError):
-        return False
-    with closing(connect()) as db, db:
-        if action == "add":
-            db.execute("INSERT INTO kids (name) VALUES (?)", (name,))
-        else:
-            db.execute("DELETE FROM tests WHERE kid = ?", (number,))
-            db.execute("DELETE FROM kids WHERE id = ?", (number,))
-    return True
-
-
-def change_test(body):
-    """Add (empty id), edit or delete one test. False if the form is bad."""
-    try:
-        form = parse_qs(body.decode("ascii"), keep_blank_values=True, errors="strict")
-        action = form["action"][0]
-        kids, tests = school()
-        number = int(form["id"][0]) if form["id"][0] else None
-        if number is not None and number not in {test["id"] for test in tests}:
-            return False
-        if action == "delete" and number is not None:
-            with closing(connect()) as db, db:
-                db.execute("DELETE FROM tests WHERE id = ?", (number,))
-            return True
-        kid = int(form["kid"][0])
-        day = date.fromisoformat(form["date"][0])
-        subject, note = clean(form["subject"][0], 40), clean(form["note"][0], 80)
-    except (KeyError, ValueError):
-        return False
-    if action != "save" or kid not in dict(kids) or not subject or day < date.today():
-        return False
-    if number is None and len(tests) >= MAX_TESTS:
-        return False
-    with closing(connect()) as db, db:
-        db.execute("INSERT OR REPLACE INTO tests (id, kid, subject, date, note) VALUES (?, ?, ?, ?, ?)",
-                   (number, kid, subject, day.isoformat(), note))
-    return True
+def read_slides(db):
+    return [json.loads(data) for data, in db.execute("SELECT data FROM slides ORDER BY place")]
 
 
 def load():
@@ -145,79 +135,245 @@ def store(**values):
         db.executemany("INSERT OR REPLACE INTO settings VALUES (?, ?)", values.items())
 
 
+def document():
+    """Everything that the page edits, read in one step."""
+    with closing(connect()) as db, db:
+        db.execute("BEGIN")
+        settings = DEFAULTS | dict(db.execute("SELECT key, value FROM settings"))
+        kids = [{"id": number, "name": name} for number, name in db.execute("SELECT id, name FROM kids ORDER BY id")]
+        fields = ("id", "kid", "subject", "date", "note")
+        tests = [dict(zip(fields, row))
+                 for row in db.execute("SELECT id, kid, subject, date, note FROM tests ORDER BY date, id")]
+        return {"version": int(settings["version"]), "minutes": int(settings["minutes"]),
+                "kids": kids, "tests": tests, "slides": read_slides(db)}
+
+
+def whole(value, low, high):
+    if type(value) is not int or not low <= value <= high:
+        raise Refused("A number is outside its limits.")
+    return value
+
+
+def one_of(value, choices):
+    if not isinstance(value, str) or value not in choices:
+        raise Refused("The page sent an unknown choice. Reload the page.")
+    return value
+
+
+def some_of(values, choices):
+    if not isinstance(values, list) or len(set(values)) != len(values):
+        raise Refused("The page sent an unknown choice. Reload the page.")
+    return [one_of(value, choices) for value in values]
+
+
+def plain(value, limit, what):
+    if not isinstance(value, str) or len(value) > limit:
+        raise Refused(f"{what} is too long.")
+    try:
+        value.encode()
+    except UnicodeEncodeError:
+        raise Refused(f"{what} has a broken character.") from None
+    return value
+
+
+def clean(value, limit, what, empty=False):
+    """One line of text. Pillow cannot measure text with line breaks."""
+    value = " ".join(plain(value, limit * 2, what).split())
+    if len(value) > limit:
+        raise Refused(f"{what} is too long.")
+    if not value and not empty:
+        raise Refused(f"{what} is empty.")
+    return value
+
+
+def unique(entries):
+    if len({entry["id"] for entry in entries}) != len(entries):
+        raise Refused("The page sent the same number twice. Reload the page.")
+    return entries
+
+
+def check_item(data):
+    kind = one_of(data["kind"], ("text", "symbol"))
+    if kind == "text":
+        text = plain(data["text"], MAX_MESSAGE, "The text").replace("\r\n", "\n")
+    else:
+        text = one_of(data["text"], tuple(SYMBOLS))
+    item = {"id": whole(data["id"], 1, MAX_ID), "kind": kind, "text": text, "size": one_of(data["size"], SIZES),
+            "x": whole(data["x"], 0, 800), "y": whole(data["y"], 0, 480)}
+    if kind == "text" and not layout(text, item["size"])[3]:
+        raise Refused("The text is too long for one slide.")
+    return item
+
+
+def check_slide(data, photos):
+    kind = one_of(data["type"], ("free", "weather", "tests"))
+    slide = {"id": whole(data["id"], 1, MAX_ID), "type": kind, "hidden": data["hidden"] is True}
+    if kind == "free":
+        photo = data["photo"]
+        if photo is not None and (type(photo) is not int or photo not in photos):
+            raise Refused("A photo is no longer on the server. Remove it from the slide or upload it again.")
+        if not isinstance(data["items"], list) or len(data["items"]) > MAX_ITEMS:
+            raise Refused(f"A slide can have up to {MAX_ITEMS} texts and symbols.")
+        return slide | {"photo": photo, "crop": whole(data["crop"], 0, 100),
+                        "items": unique([check_item(item) for item in data["items"]])}
+    look = data["look"]
+    if kind == "weather":
+        return slide | {"look": {"view": one_of(look["view"], WEATHER_VIEWS),
+                                 "show": some_of(look["show"], WEATHER_FACTS)}}
+    columns = some_of(look["cols"], COLUMNS)
+    if not columns:
+        raise Refused("Choose at least one column.")
+    return slide | {"look": {"style": one_of(look["style"], ("list", "table")), "gap": one_of(look["gap"], KID_GAPS),
+                             "rows": one_of(look["rows"], ROW_HEIGHTS), "side": look["side"] is True,
+                             "cols": columns}}
+
+
+def check_school(data):
+    kids = unique([{"id": whole(kid["id"], 1, MAX_ID), "name": clean(kid["name"], 30, "The name")}
+                   for kid in data["kids"]])
+    numbers = {kid["id"] for kid in kids}
+    tests = []
+    for test in data["tests"]:
+        try:
+            day = date.fromisoformat(test["date"])
+        except ValueError:
+            raise Refused("A test has a bad date.") from None
+        if test["kid"] not in numbers:
+            raise Refused("A test belongs to no kid.")
+        tests.append({"id": whole(test["id"], 1, MAX_ID), "kid": test["kid"], "date": day.isoformat(),
+                      "subject": clean(test["subject"], 40, "The subject"),
+                      "note": clean(test["note"], 80, "The note", empty=True)})
+    if len(kids) > MAX_KIDS:
+        raise Refused(f"You can add up to {MAX_KIDS} kids.")
+    if len(tests) > MAX_TESTS:
+        raise Refused(f"You can keep up to {MAX_TESTS} tests. Delete past tests first.")
+    return kids, sorted(unique(tests), key=lambda test: (test["date"], test["id"]))
+
+
+def check_slides(data, photos):
+    slides = unique([check_slide(slide, photos) for slide in data["slides"]])
+    if len(slides) > MAX_SLIDES:
+        raise Refused(f"You can have up to {MAX_SLIDES} slides.")
+    if all(slide["hidden"] for slide in slides):
+        raise Refused("At least one slide must be visible.")
+    kinds = [slide["type"] for slide in slides]
+    if kinds.count("weather") > 1 or kinds.count("tests") > 1:
+        raise Refused("Weather and school tests can each be on one slide only.")
+    return slides
+
+
+def save(data):
+    """Store the whole document, or nothing. Returns False if another page saved first."""
+    with closing(connect()) as db, db:
+        db.execute("BEGIN IMMEDIATE")  # check and write in one step
+        version = int(db.execute("SELECT value FROM settings WHERE key = 'version'").fetchone()[0])
+        if whole(data["version"], 0, MAX_ID) != version:
+            return False
+        minutes = whole(data["minutes"], 1, 1440)
+        kids, tests = check_school(data)
+        slides = check_slides(data, picture_numbers(db))
+        for number in used_pictures(read_slides(db)) - used_pictures(slides):
+            if picture_path(number).exists():
+                os.utime(picture_path(number))  # the time for Undo starts now
+        db.execute("DELETE FROM kids")
+        db.execute("DELETE FROM tests")
+        db.executemany("INSERT INTO kids (id, name) VALUES (:id, :name)", kids)
+        db.executemany("INSERT INTO tests (id, kid, subject, date, note)"
+                       " VALUES (:id, :kid, :subject, :date, :note)", tests)
+        write_slides(db, slides)
+        db.executemany("INSERT OR REPLACE INTO settings VALUES (?, ?)",
+                       [("minutes", str(minutes)), ("version", str(version + 1))])
+    weather_wanted.set()
+    return True
+
+
+def state():
+    """What the page needs when it opens."""
+    settings = load()
+    sizes = {}
+    with closing(connect()) as db:
+        numbers = picture_numbers(db)
+    for number in numbers:
+        with Image.open(picture_path(number)) as stored:
+            sizes[number] = stored.size
+    battery = float(settings["battery"] or 0)
+    return document() | {"photos": sizes, "next": select(True)[0]["id"], "city": settings["city"],
+                         "place": settings["place"], "fetched": settings["fetched"], "seen": settings["seen"],
+                         "battery": battery, "low": 0 < battery < LOW_BATTERY_VOLTS}
+
+
 def picture_path(number):
     return Path(DB_PATH).parent / "pictures" / f"{number}.png"
 
 
-def pictures():
-    """(number, crop position) of every stored picture, oldest first."""
-    with closing(connect()) as db:
-        rows = db.execute("SELECT id, position FROM pictures ORDER BY id").fetchall()
-    return [row for row in rows if picture_path(row[0]).exists()]
+def picture_numbers(db):
+    return {number for number, in db.execute("SELECT id FROM pictures") if picture_path(number).exists()}
+
+
+def used_pictures(slides):
+    return {slide["photo"] for slide in slides if slide.get("photo")}
+
+
+def remove_unused_pictures(age=PICTURE_GRACE):
+    """Delete pictures that have been on no slide for "age" seconds."""
+    with closing(connect()) as db, db:
+        db.execute("BEGIN IMMEDIATE")  # so no save can use one of them meanwhile
+        for number in picture_numbers(db) - used_pictures(read_slides(db)):
+            if time.time() - picture_path(number).stat().st_mtime >= age:
+                picture_path(number).unlink()
+                db.execute("DELETE FROM pictures WHERE id = ?", (number,))
 
 
 def add_picture(data):
-    """Store an upload as an upright greyscale picture that covers the screen. False if refused."""
-    if len(pictures()) >= MAX_PICTURES:
-        return False
+    """Store an upload as an upright greyscale picture that covers the screen. Returns its number and size."""
     try:
         with Image.open(io.BytesIO(data), formats=("JPEG", "PNG")) as original:
             width, height = original.size
-            if width * height > MAX_PIXELS or max(width, height) > 4 * min(width, height):
-                return False
+            if width * height > MAX_PIXELS:
+                raise Refused("The photo has too many pixels.")
+            if max(width, height) > 4 * min(width, height):
+                raise Refused("The photo is too wide or too tall.")
             upright = ImageOps.exif_transpose(original).convert("RGBA")
         flat = Image.alpha_composite(Image.new("RGBA", upright.size, "white"), upright)
         # only this result is kept, so location data in the photo is dropped
         result = ImageOps.cover(flat.convert("L"), (800, 480))
+    except Refused:
+        raise
     except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
-        return False
+        raise Refused("The file is not a readable JPEG or PNG.") from None
+    with closing(connect()) as db:
+        full = len(picture_numbers(db)) >= MAX_PICTURES
+    if full:
+        remove_unused_pictures(10 * 60)
     with closing(connect()) as db, db:  # a failed save also removes the row
+        db.execute("BEGIN IMMEDIATE")
+        if len(picture_numbers(db)) >= MAX_PICTURES:
+            raise Refused("The server holds too many photos. Delete some and try again in 10 minutes.")
         number = db.execute("INSERT INTO pictures (position) VALUES (50)").lastrowid
         picture_path(number).parent.mkdir(exist_ok=True)
         result.save(picture_path(number))
-    return True
+    return {"photo": number, "size": result.size}
 
 
-def change_picture(body):
-    """Move the crop or delete one picture. False if the form is bad."""
-    try:
-        form = parse_qs(body.decode("ascii"))
-        number, position = int(form["id"][0]), int(form["position"][0])
-        action = form["action"][0]
-    except (KeyError, ValueError):
-        return False
-    if number not in dict(pictures()) or not 0 <= position <= 100 or action not in ("save", "delete"):
-        return False
-    with closing(connect()) as db, db:
-        if action == "save":
-            db.execute("UPDATE pictures SET position = ? WHERE id = ?", (position, number))
-        else:
-            db.execute("DELETE FROM pictures WHERE id = ?", (number,))
-    if action == "delete":
-        picture_path(number).unlink(missing_ok=True)
-    return True
-
-
-def active(settings, stored):
-    """The screens in their order, without switched off or empty ones."""
-    empty = {"picture": not stored, "tests": not upcoming_tests()}
-    names = [name for name in SCREENS if settings[name + "_on"] == "1" and not empty.get(name)]
-    return sorted(names, key=lambda name: int(settings[name + "_pos"])) or ["text"]
+def upcoming_tests(tests):
+    today = date.today().isoformat()
+    return [test for test in tests if test["date"] >= today]
 
 
 def select(advance):
-    """(screen, picture number) for the next timed or button update, or for the current one."""
-    settings, stored = load(), pictures()
-    screens = active(settings, stored)
-    screen, picture = settings["current"], int(settings["picture"])
-    if screen not in screens:
-        screen = screens[0]
-    elif advance:
-        screen = screens[(screens.index(screen) + 1) % len(screens)]
-    numbers = [number for number, _ in stored]
-    if screen == "picture" and (advance or picture not in numbers):
-        picture = next((number for number in numbers if number > picture), numbers[0])
-    return screen, picture
+    """(slide, place) for the next timed or button update, or for the current one."""
+    settings, doc = load(), document()
+    slides, empty = doc["slides"], not upcoming_tests(doc["tests"])
+    shown = [not slide["hidden"] and not (slide["type"] == "tests" and empty) for slide in slides]
+    if not any(shown):
+        shown = [not slide["hidden"] for slide in slides]
+    here = next((place for place, slide in enumerate(slides) if slide["id"] == int(settings["slide"])), None)
+    if here is None:
+        start = int(settings["spot"])  # the slide was deleted: its place now has the one after it
+    else:
+        start = here + (advance or not shown[here])
+    place = next(place % len(slides) for place in range(start, start + len(slides)) if shown[place % len(slides)])
+    return slides[place], place
 
 
 def load_font(size):
@@ -228,24 +384,25 @@ def load_font(size):
         return ImageFont.truetype("arial.ttf", size)  # for tests on Windows
 
 
-def wrap(text, font, width):
+def width_of(text, font):
     # mode "1" glyphs are wider than the smoothed ones getlength measures by default
-    def measure(part):
-        return font.getlength(part, mode="1")
+    return font.getlength(text, mode="1")
 
+
+def wrap(text, font, width):
     lines = []
     for paragraph in text.split("\n"):
         line = ""
         for word in paragraph.split():
             candidate = f"{line} {word}" if line else word
-            if measure(candidate) <= width:
+            if width_of(candidate, font) <= width:
                 line = candidate
                 continue
             if line:
                 lines.append(line)
             line = ""
             for char in word:  # break a word that is wider than the screen
-                if line and measure(line + char) > width:
+                if line and width_of(line + char, font) > width:
                     lines.append(line)
                     line = ""
                 line += char
@@ -253,16 +410,29 @@ def wrap(text, font, width):
     return lines
 
 
+@lru_cache(maxsize=500)  # a long text takes a while, and each save checks every text again
+def fit(message, size):
+    """(font size, lines, line height, True if it fits): the largest font up to "size" that fits the screen."""
+    def attempt(points):
+        lines, line_height = wrap(message, load_font(points), TEXT_WIDTH), points * 5 // 4
+        return points, tuple(lines), line_height, len(lines) * line_height <= BOTTOM - 10
+
+    best = attempt(SIZES[size])
+    if best[3]:
+        return best
+    best, low, high = attempt(MIN_FONT), MIN_FONT, SIZES[size]
+    while best[3] and high - low > 1:
+        middle = attempt((low + high) // 2)
+        if middle[3]:
+            best, low = middle, middle[0]
+        else:
+            high = middle[0]
+    return best
+
+
 def layout(message, size):
-    """Shrink from the chosen size until the whole message fits."""
-    for points in range(SIZES[size], MIN_FONT - 1, -4):
-        font = load_font(points)
-        lines = wrap(message, font, TEXT_WIDTH)
-        line_height = points * 5 // 4
-        fits = len(lines) * line_height <= TEXT_HEIGHT
-        if fits:
-            break
-    return font, lines, line_height, fits
+    points, lines, line_height, fits = fit(message, size)
+    return load_font(points), lines, line_height, fits
 
 
 def fetch_json(url):
@@ -271,19 +441,24 @@ def fetch_json(url):
 
 
 def parse_forecast(data):
-    """Keep what the screen shows. Raises if the answer has another shape."""
-    now, daily = data["current"], data["daily"]
-    days = zip(daily["time"], daily["weather_code"], daily["temperature_2m_max"],
-               daily["temperature_2m_min"], daily["precipitation_probability_max"], strict=True)
-    return {"time": now["time"], "now": now["temperature_2m"], "code": now["weather_code"],
-            "days": [list(day) for day in days]}
+    """Keep what the slide shows. Raises if the answer has another shape."""
+    now, daily, hourly = data["current"], data["daily"], data["hourly"]
+    days = zip(daily["time"], daily["weather_code"], daily["temperature_2m_max"], daily["temperature_2m_min"],
+               daily["precipitation_probability_max"], daily["sunrise"], daily["sunset"], strict=True)
+    hours = zip(hourly["time"], hourly["temperature_2m"], hourly["precipitation_probability"],
+                hourly["weather_code"], hourly["is_day"], strict=True)
+    return {"time": now["time"], "offset": int(data["utc_offset_seconds"]), "now": now["temperature_2m"],
+            "code": now["weather_code"], "feels": now["apparent_temperature"], "wind": now["wind_speed_10m"],
+            "is_day": now["is_day"], "days": [list(day) for day in days], "hours": [list(hour) for hour in hours]}
 
 
 def fetch_forecast(lat, lon):
     query = urlencode({
-        "latitude": lat, "longitude": lon, "current": "temperature_2m,weather_code",
-        "daily": "weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max",
-        "timezone": "auto", "forecast_days": 4})
+        "latitude": lat, "longitude": lon,
+        "current": "temperature_2m,weather_code,apparent_temperature,wind_speed_10m,is_day",
+        "hourly": "temperature_2m,precipitation_probability,weather_code,is_day",
+        "daily": "weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,sunrise,sunset",
+        "timezone": "auto", "forecast_days": 5})
     return parse_forecast(fetch_json(f"https://api.open-meteo.com/v1/forecast?{query}"))
 
 
@@ -291,11 +466,19 @@ def fetch_forecast(lat, lon):
 WEATHER_ERRORS = (OSError, ValueError, KeyError, IndexError, TypeError, HTTPException)
 
 
+def stored_forecast(settings):
+    """The forecast, or None if there is none or an older version of this program stored it."""
+    forecast = json.loads(settings["forecast"]) if settings["forecast"] else {}
+    return forecast if "hours" in forecast else None
+
+
 def refresh_weather():
     """Fetch a new forecast if the stored one is old. On failure the old one stays."""
     with weather_lock:
         settings = load()
-        if settings["weather_on"] != "1" or time.time() - float(settings["fetched"]) < WEATHER_MAX_AGE:
+        if not any(slide["type"] == "weather" and not slide["hidden"] for slide in document()["slides"]):
+            return
+        if stored_forecast(settings) and time.time() - float(settings["fetched"]) < WEATHER_MAX_AGE:
             return
         try:
             forecast = fetch_forecast(settings["lat"], settings["lon"])
@@ -305,38 +488,48 @@ def refresh_weather():
         store(forecast=json.dumps(forecast), fetched=str(time.time()))
 
 
-def keep_weather_fresh():
+def background_work():
     # in the background, so the device never waits for the internet
     while True:
-        try:
-            refresh_weather()
-        except Exception as error:  # the thread must survive, for example a locked database
-            print(f"weather: {error!r}", flush=True)
-        time.sleep(5 * 60)
+        for job in (refresh_weather, remove_unused_pictures):
+            try:
+                job()
+            except Exception as error:  # the thread must survive, for example a locked database
+                print(f"{job.__name__}: {error!r}", flush=True)
+        weather_wanted.wait(5 * 60)
+        weather_wanted.clear()
 
 
-def set_city(body):
-    """Look up a city and its forecast. Stores all of it, or nothing and returns False."""
+def set_city(data):
+    """Look up a city and its forecast. Stores all of it, or nothing."""
+    city = clean(data["city"], 80, "The city")
     try:
-        city = parse_qs(body.decode("ascii"), errors="strict")["city"][0].strip()
-        if not 1 <= len(city) <= 80:
-            return False
         with weather_lock:
             query = urlencode({"name": city, "count": 1, "language": "de"})
-            found = fetch_json(f"https://geocoding-api.open-meteo.com/v1/search?{query}")["results"][0]
+            found = fetch_json(f"https://geocoding-api.open-meteo.com/v1/search?{query}").get("results")
+            if not found:
+                raise Refused("The city was not found.")
+            found = found[0]
             lat, lon = float(found["latitude"]), float(found["longitude"])
             forecast = fetch_forecast(lat, lon)
             place = dict.fromkeys(found.get(key) for key in ("name", "admin1", "country"))
             store(city=str(found["name"]), place=", ".join(part for part in place if part), lat=str(lat),
                   lon=str(lon), forecast=json.dumps(forecast), fetched=str(time.time()))
+    except Refused:
+        raise
     except WEATHER_ERRORS as error:
         print(f"city: {error!r}", flush=True)
-        return False
-    return True
+        raise Refused("The weather service did not answer. Try again later.") from None
+    settings = load()
+    return {"city": settings["city"], "place": settings["place"]}
 
 
 def upcoming(forecast, today):
-    return [day for day in forecast["days"] if day[0] >= today][:3]
+    return [day for day in forecast["days"] if day[0] >= today]
+
+
+def percent(value):
+    return "?" if value is None else f"{round(value)}%"
 
 
 def degrees(value):
@@ -356,46 +549,232 @@ def fitted(text, size, width):
     return font
 
 
-def draw_weather(draw, settings):
-    def centred(x, y, text, size, width):
-        draw.text((x, y), text, font=fitted(text, size, width), fill=0, anchor="mm")
+def icon_kind(code, is_day=1):
+    if code in (0, 1):
+        return "sun" if is_day else "moon"
+    if code == 2:
+        return "part" if is_day else "part-night"
+    if code in (45, 48):
+        return "fog"
+    if code in (71, 73, 75, 77, 85, 86):
+        return "snow"
+    if code is None or code < 51:
+        return "cloud"
+    return "storm" if code >= 95 else "rain"
 
-    centred(400, 40, settings["city"], 48, 760)
+
+def icon_mask(kind, size):
+    """The black dots of a weather icon. Drawn 4 times too large, so the curves are smooth."""
+    side = round(size * 1.2)
+    big = Image.new("L", (side * 4, side * 4), 0)
+    draw = ImageDraw.Draw(big)
+    s, middle, pen = size * 4, side * 2, max(8, round(size * 4 / 22))
+
+    def disc(x, y, radius, fill):
+        draw.ellipse((x - radius, y - radius, x + radius, y + radius), fill=fill)
+
+    def line(x1, y1, x2, y2, width):
+        draw.line((x1, y1, x2, y2), fill=255, width=round(width))
+        for x, y in ((x1, y1), (x2, y2)):
+            disc(x, y, width / 2, 255)
+
+    def sun(x, y, radius):
+        for step in range(8):
+            across, down = math.cos(step * math.pi / 4) * radius, math.sin(step * math.pi / 4) * radius
+            line(x + across * 1.4, y + down * 1.4, x + across * 1.85, y + down * 1.85, pen * 1.3)
+        disc(x, y, radius, 255)
+        disc(x, y, radius - pen, 0)
+
+    def moon(x, y, radius):
+        disc(x, y, radius, 255)
+        disc(x + radius * 0.47, y - radius * 0.27, radius * 0.87, 0)
+
+    def cloud(x, y, z):
+        for edge, fill in ((0, 255), (-pen, 0)):
+            for a, b, radius in ((-0.27, 0.08, 0.17), (-0.02, -0.08, 0.26), (0.27, 0.06, 0.19)):
+                disc(x + a * z, y + b * z, radius * z + edge, fill)
+            draw.rectangle((x - 0.27 * z, y, x + 0.27 * z, y + 0.25 * z + edge), fill=fill)
+
+    if kind == "sun":
+        sun(middle, middle, s * 0.25)
+    elif kind == "moon":
+        moon(middle, middle, s * 0.3)
+    elif kind in ("part", "part-night"):
+        (sun if kind == "part" else moon)(middle + s * 0.16, middle - s * 0.14, s * 0.19)
+        cloud(middle - s * 0.06, middle + s * 0.12, s * 0.8)
+    elif kind == "cloud":
+        cloud(middle, middle, s * 0.95)
+    else:
+        cloud(middle, middle - s * 0.12, s * 0.88)
+        low = middle + s * 0.27
+        if kind == "storm":
+            bolt = ((0.04, -0.1), (-0.13, 0.1), (-0.01, 0.1), (-0.06, 0.26), (0.13, 0.04), (0.01, 0.04), (0.1, -0.1))
+            draw.polygon([(middle + a * s, low + b * s) for a, b in bolt], fill=255)
+        elif kind == "fog":
+            for down in (0, 0.12):
+                line(middle - 0.28 * s, low + down * s, middle + 0.28 * s, low + down * s, pen * 1.2)
+        else:
+            for a in (-0.22, 0, 0.22):
+                if kind == "rain":
+                    line(middle + (a + 0.04) * s, low - s * 0.05, middle + (a - 0.04) * s, low + s * 0.13, pen * 1.4)
+                else:
+                    disc(middle + a * s, low + (0 if a else s * 0.1), max(8, s * 0.04), 255)
+    return big.resize((side, side), Image.Resampling.LANCZOS).point(lambda value: 255 if value > 127 else 0, "1")
+
+
+def draw_weather(image, draw, settings, look):
+    def write(x, y, text, size, anchor="mm", width=760):
+        draw.text((x, y), text, font=fitted(text, size, width), fill=0, anchor=anchor)
+
+    def icon(kind, x, y, size):
+        mask = icon_mask(kind, size)
+        image.paste(0, (round(x - mask.width / 2), round(y - mask.height / 2)), mask)
+
+    def rule(x, y, width, height=1):
+        draw.rectangle((x, y, x + width - 1, y + height - 1), fill=0)
+
+    forecast = stored_forecast(settings)
     days = []
-    if settings["forecast"] and time.time() - float(settings["fetched"]) < WEATHER_EXPIRED:
-        forecast = json.loads(settings["forecast"])
-        days = upcoming(forecast, date.today().isoformat())
+    if forecast and time.time() - float(settings["fetched"]) < WEATHER_EXPIRED:
+        now = datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(seconds=forecast["offset"])  # in the city
+        days = upcoming(forecast, now.date().isoformat())
     if not days:
-        centred(400, 220, "No weather data", 48, 760)
+        write(400, 40, settings["city"], 48)
+        write(400, 220, "No weather data", 48)
         return
-    centred(400, 130, degrees(forecast["now"]), 110, 760)
-    centred(400, 210, condition(forecast["code"]), 36, 760)
-    for column, (day, code, high, low, rain) in enumerate(days):
-        x = 400 + (2 * column - len(days) + 1) * 130
-        centred(x, 270, date.fromisoformat(day).strftime("%a %d.%m."), 28, 250)
-        centred(x, 308, condition(code), 26, 250)
-        centred(x, 355, f"{degrees(high)} / {degrees(low)}", 46, 250)
-        centred(x, 395, f"Rain {'?' if rain is None else rain}%", 24, 250)
-    try:
-        as_of = datetime.fromisoformat(forecast["time"]).strftime("As of %d.%m. %H:%M. ")
-    except ValueError:
-        as_of = ""
-    centred(400, 428, as_of + "Weather data by Open-Meteo.com", 18, 760)
+    city = settings["city"]
+    if time.time() - float(settings["fetched"]) > WEATHER_LATE:
+        city += f" (as of {forecast['time'][11:16]})"
+    today = days[0]
+    values = {"feels": ("Feels like", degrees(forecast["feels"])),
+              "rain": ("Rain", percent(today[4])),
+              "wind": ("Wind", "?" if forecast["wind"] is None else f"{round(forecast['wind'])} km/h"),
+              "sun": ("Sun", f"{(today[5] or '')[11:16] or '?'} – {(today[6] or '')[11:16] or '?'}")}
+    facts = [("Today", f"{degrees(today[2])} / {degrees(today[3])}")]
+    facts += [values[name] for name in WEATHER_FACTS if name in look["show"]]
+    kind = icon_kind(forecast["code"], forecast["is_day"])
+
+    def head():
+        icon(kind, 80, 80, 138)
+        write(172, 74, degrees(forecast["now"]), 100, "lm", 290)
+        write(172, 140, condition(forecast["code"]), 24, "lm", 285)
+        write(16, 174, city, 24, "lm", 440)
+        for number, (name, value) in enumerate(facts):
+            y = 20 + number * 33 + (5 - len(facts)) * 14
+            write(470, y, name, 24, "lm", 140)
+            write(784, y, value, 24, "rm", 170)
+            if number:
+                rule(470, y - 17, 314)
+
+    def chart(top, bottom, icons):
+        """Temperature line and rain bars for the next 24 hours."""
+        start = now.strftime("%Y-%m-%dT%H:00")
+        hours = [hour for hour in forecast["hours"] if hour[0] >= start][:24]
+        known = [hour[1] for hour in hours if hour[1] is not None]
+        if not known:
+            return write(400, (top + bottom) // 2, "No hourly data", 24)
+        base, bar = bottom - 24, (bottom - top) * 0.38
+        high, low = top + (88 if icons else 30), base - bar - 8
+        span = max(known) - min(known) or 1
+
+        def spot(number, value):
+            return 40 + number * 31.3, low - (value - min(known)) / span * (low - high)
+
+        for number, hour in enumerate(hours):
+            height = round((hour[2] or 0) / 100 * bar)
+            for x in range(0, 22, 4) if height else ():
+                rule(round(40 + number * 31.3) - 11 + x, base - height, 2, height)
+        rule(16, base, 768)
+        points = [spot(number, hour[1]) for number, hour in enumerate(hours) if hour[1] is not None]
+        draw.line(points, fill=0, width=4, joint="curve")
+        for number, hour in list(enumerate(hours))[::3]:
+            x = 40 + number * 31.3
+            write(x, bottom - 10, hour[0][11:16], 20)
+            if hour[1] is not None:
+                near = [spot(n, hours[n][1])[1] for n in (number - 1, number, number + 1)
+                        if 0 <= n < len(hours) and hours[n][1] is not None]
+                write(x, min(near) - 19, degrees(hour[1]), 24)  # clear of a steep line
+            if icons:
+                icon(icon_kind(hour[3], hour[4]), x, top + 28, 60)
+        write(784, bottom - 10, "Rain", 16, "rm")
+
+    if look["view"] == "simple":
+        write(400, 30, city, 32)
+        icon(kind, 215, 185, 290)
+        write(385, 165, degrees(forecast["now"]), 190, "lm", 400)
+        write(400, 324, condition(forecast["code"]), 40)
+        rule(16, 356, 768)
+        width = 768 / len(facts)
+        for number, (name, value) in enumerate(facts):
+            write(16 + width * (number + 0.5), 384, name, 20, width=width - 12)
+            write(16 + width * (number + 0.5), 420, value, 30, width=width - 12)
+        return
+    head()
+    rule(16, 194, 768)
+    if look["view"] == "hours":
+        chart(202, 458, True)
+        return
+    chart(200, 352, False)
+    rule(16, 360, 768)
+    for number, day in enumerate(days[1:4]):
+        x = 16 + number * 260
+        if number:
+            rule(x - 6, 367, 1, 92)
+        write(x + 4, 381, date.fromisoformat(day[0]).strftime("%a %d.%m."), 24, "lm", 240)
+        icon(icon_kind(day[1]), x + 45, 427, 72)
+        write(x + 92, 415, f"{degrees(day[2])} / {degrees(day[3])}", 30, "lm", 155)
+        write(x + 92, 447, f"Rain {percent(day[4])}", 20, "lm", 155)
 
 
 def days_left(days):
     return {0: "today", 1: "tomorrow"}.get(days, f"in {days} days")
 
 
-def test_rows(tests):
-    """Group the soonest tests that fit by kid: ([(name, tests)], number left out)."""
-    kids = school()[0]
+def cell(test, column, kids):
+    if column == "date":
+        return date.fromisoformat(test["date"]).strftime("%a %d.%m.")
+    if column == "days":
+        return days_left((date.fromisoformat(test["date"]) - date.today()).days)
+    return kids[test["kid"]] if column == "kid" else test[column]
+
+
+def place_tests(kids, tests, look):
+    """Fit the soonest tests on the slide: ([(kid name or "", tests, x, y)], number left out)."""
+    row, title = row_height(look), look["style"] == "table"
+    merged = "kid" in look["cols"]  # then all kids share one list
+    across = 2 if look["side"] and not merged else 1
     for shown in range(len(tests), -1, -1):
-        groups = [(name, [test for test in tests[:shown] if test["kid"] == number]) for number, name in kids]
+        groups = [("", tests[:shown])] if merged else [
+            (kid["name"], [test for test in tests[:shown] if test["kid"] == kid["id"]]) for kid in kids]
         groups = [group for group in groups if group[1]]
+        placed, y = [], 10
+        for first in range(0, len(groups), across):
+            if first:
+                y += KID_GAPS[look["gap"]]
+            pair = groups[first:first + across]
+            placed += [(name, theirs, 16 + 392 * number, y) for number, (name, theirs) in enumerate(pair)]
+            y += max((NAME_HEIGHT if name else 0) + (title + len(theirs)) * row for name, theirs in pair)
         more = len(tests) - shown
-        if len(groups) + shown + bool(more) <= MAX_ROWS:  # names, tests and the "+N more" line
-            return groups, more
+        if y + (row if more else 0) <= BOTTOM:
+            return placed, more, y
+
+
+def row_height(look):
+    return ROW_HEIGHTS[look["rows"]] - (2 if narrow(look) else 0)
+
+
+def narrow(look):
+    return look["side"] and "kid" not in look["cols"]
+
+
+def column_widths(wanted, columns, total):
+    """Take space from the long texts first, so that dates stay readable."""
+    widths = list(wanted)
+    while sum(widths) > total:
+        flexible = [n for n, column in enumerate(columns) if column in ("subject", "note", "kid") and widths[n] > 56]
+        widest = max(flexible or range(len(widths)), key=lambda n: widths[n])
+        widths[widest] -= 1
+    return widths
 
 
 def shortened(text, font, width):
@@ -406,208 +785,133 @@ def shortened(text, font, width):
     return text + "…"
 
 
-def draw_tests(draw):
-    def row(x, y, text, font, width):
-        draw.text((x, y), shortened(text, font, width), font=font, fill=0, anchor="lm")
-
-    tests = upcoming_tests()
+def draw_tests(draw, kids, tests, look):
+    tests = upcoming_tests(tests)
     if not tests:
         draw.text((400, 220), "No upcoming tests", font=load_font(48), fill=0, anchor="mm")
         return
-    groups, more = test_rows(tests)
-    big, small = load_font(30), load_font(24)
-    y = 24
-    for name, their_tests in groups:
-        row(16, y, name, big, 768)
-        draw.line((16, y + 17, 784, y + 17), fill=0)
-        y += ROW_HEIGHT
-        for test in their_tests:
-            day = date.fromisoformat(test["date"])
-            row(32, y, day.strftime("%a %d.%m."), small, 150)
-            row(190, y, days_left((day - date.today()).days), small, 140)
-            row(340, y, f"{test['subject']}: {test['note']}" if test["note"] else test["subject"], small, 444)
-            y += ROW_HEIGHT
+    placed, more, end = place_tests(kids, tests, look)
+    table, columns, row = look["style"] == "table", look["cols"], row_height(look)
+    total, font = (376, load_font(20)) if narrow(look) else (768, load_font(24))
+    names, pad = {kid["id"]: kid["name"] for kid in kids}, 8
+    wanted = []
+    for column in columns:
+        texts = [cell(test, column, names) for test in tests] + ([COLUMNS[column]] if table else [])
+        wanted.append(math.ceil(max(width_of(text, font) for text in texts)) + 2 * pad + (0 if table else 8))
+    widths = column_widths(wanted, columns, total)
+    if table:
+        widths[-1] += total - sum(widths)
+
+    def write(x, y, text, font, width):
+        draw.text((x, y), shortened(text, font, width), font=font, fill=0, anchor="lm")
+
+    for name, theirs, left, y in placed:
+        right = left + total - 1
+        if name:
+            write(left, y + 17, name, load_font(30), total)
+            y += NAME_HEIGHT
+            if not table:
+                draw.line((left, y - 3, right, y - 3), fill=0)
+        top = y
+        rows = [[cell(test, column, names) for column in columns] for test in theirs]
+        for texts in ([[COLUMNS[column] for column in columns]] if table else []) + rows:
+            x = left
+            for text, width in zip(texts, widths):
+                write(x + pad, y + row // 2 + 1, text, font, width - 2 * pad + 2)
+                x += width
+            y += row
+            if table:
+                draw.line((left, y, right, y), fill=0)
+        if table:
+            draw.line((left, top, right, top), fill=0)
+            for x in [left + sum(widths[:number]) for number in range(len(widths))] + [right]:
+                draw.line((x, top, x, y), fill=0)
     if more:
-        row(32, y, f"+{more} more", small, 444)
+        write(24, end + row // 2 + 1, f"+{more} more", font, 444)
 
 
-def render(screen="text", picture=0):
+def ink(symbol, font):
+    """The box of the black dots. getbbox also counts the empty space beside them."""
+    mask, (across, down) = font.getmask2(symbol, mode="1")
+    left, top, right, bottom = mask.getbbox()
+    return left + across, top + down, right + across, bottom + down
+
+
+def symbol_font(symbol, size):
+    """A font in which the longer side of the symbol has this size, and the box of the symbol."""
+    left, top, right, bottom = ink(symbol, load_font(size))
+    font = load_font(round(size * size / max(right - left, bottom - top)))
+    return font, ink(symbol, font)
+
+
+def item_box(item):
+    """(centre x, centre y, width, height), moved so that all of it is on the screen."""
+    if item["kind"] == "symbol":
+        width = height = SIZES[item["size"]] * 5 // 4
+    else:
+        font, lines, line_height, _ = layout(item["text"], item["size"])
+        width = max(40, math.ceil(max(width_of(line, font) for line in lines)) + 16)
+        height = len(lines) * line_height + 6
+    x = min(max(item["x"], width / 2), 800 - width / 2)
+    y = min(max(item["y"], height / 2), 480 - height / 2)
+    return x, y, width, height
+
+
+def draw_free(image, draw, slide):
+    if slide["photo"] and picture_path(slide["photo"]).exists():  # a lost file must not stop the device
+        centre = slide["crop"] / 100  # only the longer side is cropped
+        with Image.open(picture_path(slide["photo"])) as stored:
+            image.paste(ImageOps.fit(stored, (800, 480), centering=(centre, centre)).convert("1"))  # dithered
+    for item in slide["items"]:
+        x, y, width, height = item_box(item)
+        if slide["photo"] and item["text"].strip():
+            draw.rectangle((x - width / 2, y - height / 2, x + width / 2, y + height / 2), fill=1)  # readable
+        if item["kind"] == "symbol":
+            font, (left, top, right, bottom) = symbol_font(item["text"], SIZES[item["size"]])
+            draw.text((x - (left + right) / 2, y - (top + bottom) / 2), item["text"], font=font, fill=0)
+            continue
+        font, lines, line_height, _ = layout(item["text"], item["size"])
+        for number, line in enumerate(lines):
+            down = (number - (len(lines) - 1) / 2) * line_height
+            draw.text((x, y + down), line, font=font, fill=0, anchor="mm")
+
+
+def render(slide, kids, tests):
     """The one source for the device image and the preview (mode "1", 800 x 480)."""
     settings = load()
     image = Image.new("1", (800, 480), 1)
-    positions = dict(pictures())
-    if screen == "picture" and picture in positions:
-        centre = positions[picture] / 100  # only the longer side is cropped
-        with Image.open(picture_path(picture)) as stored:
-            image = ImageOps.fit(stored, (800, 480), centering=(centre, centre)).convert("1")  # dithered
-        draw = ImageDraw.Draw(image)
-    elif screen == "weather":
-        draw = ImageDraw.Draw(image)
-        draw_weather(draw, settings)
-    elif screen == "tests":
-        draw = ImageDraw.Draw(image)
-        draw_tests(draw)
+    draw = ImageDraw.Draw(image)
+    if slide["type"] == "weather":
+        draw_weather(image, draw, settings, slide["look"])
+    elif slide["type"] == "tests":
+        draw_tests(draw, kids, tests, slide["look"])
     else:
-        draw = ImageDraw.Draw(image)
-        font, lines, line_height, _ = layout(settings["message"], settings["size"])
-        top = 10 + (TEXT_HEIGHT - len(lines) * line_height) // 2
-        for number, line in enumerate(lines):
-            draw.text((400, top + number * line_height + line_height // 2), line, font=font, fill=0, anchor="mm")
+        draw_free(image, draw, slide)
 
-    small = load_font(22)
+    small = load_font(12)
     updated = datetime.now().strftime("Updated %d.%m.%Y %H:%M")
-    draw.rectangle((4, 444, 20 + draw.textlength(updated, font=small), 476), fill=1)  # readable on pictures
-    draw.text((12, 460), updated, font=small, fill=0, anchor="lm")
+    draw.rectangle((2, 463, 10 + draw.textlength(updated, font=small), 479), fill=1)  # readable on pictures
+    draw.text((6, 472), updated, font=small, fill=0, anchor="lm")
     if settings["battery"] and float(settings["battery"]) < LOW_BATTERY_VOLTS:
-        draw.rectangle((600, 444, 795, 476), fill=0)
-        draw.text((697, 460), "Battery low", font=small, fill=1, anchor="mm")
+        draw.rectangle((684, 460, 799, 479), fill=0)
+        draw.text((742, 470), "Battery low", font=load_font(16), fill=1, anchor="mm")
     return image
+
+
+def preview(data):
+    """Draw a slide that is not saved yet. The page shows this picture while you edit."""
+    kids, tests = check_school(data)
+    with closing(connect()) as db:
+        photos = picture_numbers(db)
+    slide = check_slide(data["slide"], photos)
+    return {"png": base64.b64encode(to_png(render(slide, kids, tests))).decode(),
+            "boxes": {item["id"]: item_box(item) for item in slide.get("items", [])}}
 
 
 def to_png(image):
     out = io.BytesIO()
     image.save(out, "PNG")
     return out.getvalue()
-
-
-def test_form(kids, test):
-    """The add form (test is None) or the edit form of one test."""
-    values = test or {"id": "", "kid": None, "date": "", "subject": "", "note": ""}
-    options = "".join(
-        f'<option value="{number}"{" selected" if number == values["kid"] else ""}>{html.escape(name)}</option>'
-        for number, name in kids
-    )
-    delete = '<button name="action" value="delete" formnovalidate>Delete</button>' if test else ""
-    return (
-        f'<form method="post" action="/test"><input type="hidden" name="id" value="{values["id"]}">'
-        f'<p><label>Kid <select name="kid">{options}</select></label> '
-        f'<label>Date <input type="date" name="date" required value="{values["date"]}"></label> '
-        f'<label>Subject <input name="subject" maxlength="40" required value="{html.escape(values["subject"])}">'
-        f'</label> <label>Note <input name="note" maxlength="80" value="{html.escape(values["note"])}"></label> '
-        f'<button name="action" value="save">{"Save" if test else "Add test"}</button> {delete}</p></form>'
-    )
-
-
-def school_section():
-    kids, tests = school()
-    today = date.today().isoformat()
-
-    def listed(number, past):
-        return "".join(
-            f'<h4>{date.fromisoformat(test["date"]).strftime("%d.%m.%Y")}</h4>{test_form(kids, test)}'
-            for test in tests
-            if test["kid"] == number and (test["date"] < today) == past
-        )
-
-    parts = []
-    for number, name in kids:
-        past = listed(number, True)
-        parts.append(
-            f"<h3>{html.escape(name)}</h3>{listed(number, False)}"
-            + (f"<details><summary>Past tests</summary>{past}</details>" if past else "")
-            + '<form method="post" action="/kid" onsubmit="return confirm(\'Delete this kid and all their tests?\')">'
-            f'<input type="hidden" name="id" value="{number}">'
-            '<p><button name="action" value="delete">Delete kid and all their tests</button></p></form>'
-        )
-    add = f"<h3>Add a test</h3>{test_form(kids, None)}" if kids else "<p>Add a kid first.</p>"
-    return (
-        "<h2>School tests</h2>" + add + "".join(parts)
-        + '<form method="post" action="/kid"><p><label>New kid <input name="name" maxlength="30" required></label> '
-        '<button name="action" value="add">Add kid</button></p></form>'
-        '<img src="/preview.png?screen=tests" alt="Preview of the school test screen">'
-    )
-
-
-def page(saved):
-    s = load()
-    options = "".join(
-        f'<option value="{name}"{" selected" if name == s["size"] else ""}>{name.title()}</option>'
-        for name in SIZES
-    )
-    stored = pictures()
-    screen_rows = "".join(
-        f'<p><label><input type="checkbox" name="{name}_on" value="1"{" checked" if s[name + "_on"] == "1" else ""}>'
-        f' {title}</label> <label>Position <input type="number" name="{name}_pos" min="1" max="9" required'
-        f' value="{s[name + "_pos"]}"></label></p>'
-        for name, title in SCREENS.items()
-    )
-    picture_rows = "".join(
-        f'<form method="post" action="/picture"><input type="hidden" name="id" value="{number}">'
-        f'<img src="/preview.png?picture={number}" alt="Picture {number} on the device screen">'
-        f'<p><label>Crop position <input type="range" name="position" min="0" max="100" value="{position}"></label>'
-        f' <button name="action" value="save">Save crop</button>'
-        f' <button name="action" value="delete">Delete</button></p></form>'
-        for number, position in stored
-    )
-    coming = SCREENS[select(True)[0]]
-    device = "The device has not reported yet."
-    if s["seen"]:
-        device = f"Device last seen {s['seen']}, battery {s['battery'] or 'unknown'} V."
-    return f"""<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>TRMNL</title>
-<style>
-body {{ font: 16px sans-serif; max-width: 800px; margin: 1em auto; padding: 0 1em; }}
-textarea {{ width: 100%; box-sizing: border-box; font: inherit; }}
-img {{ width: 100%; border: 1px solid #888; }}
-</style>
-</head>
-<body>
-<h1>TRMNL</h1>
-{'<p role="status">Saved.</p>' if saved else ''}
-<form method="post" action="/">
-<p><label for="message">Message</label><br>
-<textarea id="message" name="message" rows="6" maxlength="{MAX_MESSAGE}">
-{html.escape(s["message"])}</textarea></p>
-<p><label for="size">Text size</label>
-<select id="size" name="size">{options}</select></p>
-<p><label for="minutes">Refresh every (minutes)</label>
-<input id="minutes" name="minutes" type="number" min="1" max="1440" required value="{s["minutes"]}"></p>
-<fieldset><legend>Screens (lowest position first)</legend>{screen_rows}</fieldset>
-<p><button>Save</button></p>
-</form>
-<h2>Next update: {coming}</h2>
-<img src="/preview.png" alt="Preview of the next screen">
-<p>{device}</p>
-<h2>Message screen</h2>
-<img src="/preview.png?screen=text" alt="Preview of the message screen">
-<h2>Weather screen</h2>
-<form method="post" action="/city">
-<p><label for="city">City</label> <input id="city" name="city" maxlength="80" required value="{html.escape(s["city"])}">
-<button>Change city</button></p>
-</form>
-<p>Forecast for {html.escape(s["place"])}.</p>
-<img src="/preview.png?screen=weather" alt="Preview of the weather screen">
-<p><a href="https://open-meteo.com/">Weather data by Open-Meteo.com</a>
-(<a href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a>).
-Location data based on <a href="https://www.geonames.org">GeoNames</a>.</p>
-{school_section()}
-<h2>Pictures</h2>
-<p>The pictures screen shows the next picture each time.</p>
-<p><label for="file">Add a picture (JPEG or PNG)</label> <input id="file" type="file" accept="image/jpeg,image/png">
-<button type="button" id="upload">Upload</button></p>
-<p id="status" role="status"></p>
-{picture_rows}
-<script>
-document.getElementById("upload").onclick = async () => {{
-  const file = document.getElementById("file").files[0];
-  const status = document.getElementById("status");
-  if (!file) {{ status.textContent = "Choose a picture first."; return; }}
-  status.textContent = "Uploading...";
-  try {{
-    const answer = await fetch("/upload", {{ method: "POST", body: file }});
-    if (answer.ok) location.href = "/?saved";
-    else status.textContent = "Not saved. Use a JPEG or PNG under 20 MB that is not extremely wide or tall.";
-  }} catch (error) {{
-    status.textContent = "Upload failed. The picture may be larger than 20 MB.";
-  }}
-}};
-</script>
-</body>
-</html>"""
 
 
 def remember_device(headers):
@@ -622,36 +926,11 @@ def remember_device(headers):
         store(seen=datetime.now().strftime("%d.%m.%Y %H:%M"))
 
 
-def parse_form(body):
-    """Return the settings to store, or None if any value is bad."""
-    try:
-        form = parse_qs(body.decode("ascii"), keep_blank_values=True, errors="strict")
-        message = form["message"][0].replace("\r\n", "\n")
-        size = form["size"][0]
-        minutes = int(form["minutes"][0])
-        screens = {}
-        for name in SCREENS:
-            screens[name + "_on"] = "1" if form.get(name + "_on") == ["1"] else "0"
-            screens[name + "_pos"] = int(form[name + "_pos"][0])
-    except (KeyError, ValueError):
-        return None
-    if not any(screens[name + "_on"] == "1" for name in SCREENS):
-        return None
-    if not all(1 <= screens[name + "_pos"] <= 9 for name in SCREENS):
-        return None
-    if size not in SIZES or not 1 <= minutes <= 1440 or len(message) > MAX_MESSAGE:
-        return None
-    if not layout(message, size)[3]:
-        return None
-    return {"message": message, "size": size, "minutes": str(minutes),
-            **{key: str(value) for key, value in screens.items()}}
-
-
 class Handler(BaseHTTPRequestHandler):
     timeout = 30  # drop clients that stop talking
 
-    def reply(self, content_type, body, extra={}):
-        self.send_response(200)
+    def reply(self, content_type, body, extra={}, status=200):
+        self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
@@ -660,36 +939,42 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def answer(self, data, status=200):
+        self.reply("application/json", json.dumps(data).encode(), status=status)
+
     def do_GET(self):
         url = urlsplit(self.path)
         if url.path == "/":
-            self.reply("text/html; charset=utf-8", page(url.query == "saved").encode())
+            self.reply("text/html; charset=utf-8", PAGE)
+        elif url.path == "/state":
+            self.answer(state())
         elif url.path == "/preview.png":
-            query = parse_qs(url.query)
-            if query.get("screen") in (["text"], ["weather"], ["tests"]):
-                choice = (query["screen"][0], 0)
-            elif query.get("picture", [""])[0].isdecimal():
-                choice = ("picture", int(query["picture"][0]))
-            else:
-                choice = select(True)  # what the next timed update shows
-            self.reply("image/png", to_png(render(*choice)))
+            doc, wanted = document(), parse_qs(url.query).get("slide", [""])[0]
+            slide = next((slide for slide in doc["slides"] if str(slide["id"]) == wanted), None)
+            if wanted and not slide:
+                self.send_error(404)
+                return
+            slide = slide or select(True)[0]  # what the next timed update shows
+            self.reply("image/png", to_png(render(slide, doc["kids"], doc["tests"])))
         elif url.path == "/image.raw":
             # store first, so a low battery warning is already in this image
             remember_device(self.headers)
             self.log_message("device battery=%s wake=%s", self.headers.get("X-Battery"), self.headers.get("X-Wake"))
             wake = self.headers.get("X-Wake")
-            screen, picture = select(wake in ("timer", "button"))
+            slide, place = select(wake in ("timer", "button"))
             if wake in ("timer", "button", "power"):  # other requests change nothing
-                store(current=screen, picture=str(picture))
-            seconds = int(load()["minutes"]) * 60
+                store(slide=str(slide["id"]), spot=str(place))
+            doc = document()
             # tobytes() is already the panel format: MSB first, 1 = white
-            self.reply("application/octet-stream", render(screen, picture).tobytes(), {"X-Sleep-Seconds": str(seconds)})
+            self.reply("application/octet-stream", render(slide, doc["kids"], doc["tests"]).tobytes(),
+                       {"X-Sleep-Seconds": str(doc["minutes"] * 60)})
         else:
             self.send_error(404)
 
     def do_POST(self):
-        if self.path not in ("/", "/upload", "/picture", "/city", "/kid", "/test"):
-            self.send_error(404)
+        actions = {"/save": save, "/preview": preview, "/city": set_city, "/upload": add_picture}
+        if self.path not in actions:
+            self.answer({"error": "Unknown address."}, 404)
             return
         limit = MAX_UPLOAD if self.path == "/upload" else MAX_BODY
         try:
@@ -697,34 +982,32 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             length = -1
         if length < 0:
-            self.send_error(411)
+            self.answer({"error": "The size is missing."}, 411)
             return
         # read a little past the limit before refusing, or the browser sees a reset
         body = self.rfile.read(min(length, max(limit, 1024 * 1024)))
         origin = self.headers.get("Origin")
         if origin and urlsplit(origin).netloc != self.headers.get("Host"):
-            self.send_error(403, explain="Other websites may not change these settings.")
+            self.answer({"error": "Other websites may not change these settings."}, 403)
             return
         if length > limit:
-            self.send_error(413)
+            self.answer({"error": "The file is too large."}, 413)
             return
-        if self.path == "/":
-            values = parse_form(body)
-            ok = values is not None
-            if ok:
-                store(**values)
+        try:
+            result = actions[self.path](body if self.path == "/upload" else json.loads(body))
+        except Refused as error:
+            self.answer({"error": str(error)}, 400)
+            return
+        except (ValueError, KeyError, TypeError, AttributeError, RecursionError) as error:
+            print(f"{self.path}: {type(error).__name__}", flush=True)  # no content: it can hold names
+            self.answer({"error": "The page sent something unexpected. Reload the page."}, 400)
+            return
+        if result is False:
+            self.answer({"error": "Changed on another device."}, 409)
+        elif result is True:
+            self.answer(state())
         else:
-            actions = {"/upload": add_picture, "/picture": change_picture, "/city": set_city,
-                       "/kid": change_kid, "/test": change_test}
-            ok = actions[self.path](body)
-        if not ok:
-            self.send_error(400, explain="Not saved. A value or picture was refused, the message is too long, "
-                                    "the city was not found or the weather service did not answer.")
-            return
-        self.send_response(303)
-        self.send_header("Location", "/?saved")
-        self.send_header("Content-Length", "0")
-        self.end_headers()
+            self.answer(result)
 
 
 def make_server(port):
@@ -732,5 +1015,5 @@ def make_server(port):
 
 
 if __name__ == "__main__":
-    threading.Thread(target=keep_weather_fresh, daemon=True).start()
+    threading.Thread(target=background_work, daemon=True).start()
     make_server(PORT).serve_forever()

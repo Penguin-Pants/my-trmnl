@@ -1,31 +1,45 @@
+import base64
 import io
 import json
+import os
+import re
+import sqlite3
 import tempfile
 import threading
 import time
 import unittest
 import unittest.mock
 from contextlib import closing
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from urllib.error import HTTPError
-from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 from PIL import Image
 
 import server
 
-GOOD = {"message": "Hallo", "size": "medium", "minutes": "30",
-        "text_on": "1", "text_pos": "1", "picture_on": "1", "picture_pos": "2", "weather_pos": "3",
-        "tests_pos": "4"}
+TESTS_LOOK, WEATHER_LOOK = server.TESTS_LOOK, server.WEATHER_LOOK
 
-# shape and values of a real Open-Meteo answer
+
+def hours_from(start, count):
+    return [(start + timedelta(hours=number)).strftime("%Y-%m-%dT%H:%M") for number in range(count)]
+
+
+# shape of an Open-Meteo answer, from its documentation
+TODAY = datetime.now(timezone.utc).replace(tzinfo=None, hour=0, minute=0, second=0, microsecond=0)
+DAYS = [(TODAY + timedelta(number)).date().isoformat() for number in range(5)]
 FORECAST = {
-    "current": {"time": "2026-12-27T21:00", "temperature_2m": 5.2, "weather_code": 3},
-    "daily": {"time": ["2026-12-27", "2026-12-28", "2026-12-29", "2026-12-30"], "weather_code": [61, 61, 61, 3],
-              "temperature_2m_max": [7.6, 10.1, 8.7, 8.1], "temperature_2m_min": [4.6, 5.3, 4.7, 4.7],
-              "precipitation_probability_max": [55, 85, 18, None]},
+    "utc_offset_seconds": 0,
+    "current": {"time": f"{DAYS[0]}T00:15", "temperature_2m": 5.2, "weather_code": 3, "apparent_temperature": 2.4,
+                "wind_speed_10m": 14.4, "is_day": 1},
+    "hourly": {"time": hours_from(TODAY, 120), "temperature_2m": [number % 9 for number in range(120)],
+               "precipitation_probability": [number % 100 for number in range(119)] + [None],
+               "weather_code": [61] * 120, "is_day": [1] * 120},
+    "daily": {"time": DAYS, "weather_code": [61, 61, 71, 3, 0],
+              "temperature_2m_max": [7.6, 10.1, 8.7, 8.1, 7.0], "temperature_2m_min": [4.6, 5.3, 4.7, 4.7, 2.0],
+              "precipitation_probability_max": [55, 85, 18, None, 0],
+              "sunrise": [f"{day}T08:15" for day in DAYS], "sunset": [f"{day}T16:33" for day in DAYS]},
 }
 CITY = {"results": [{"name": "Tübingen", "admin1": "Baden-Württemberg", "country": "Deutschland",
                      "latitude": 48.52, "longitude": 9.06}]}
@@ -63,59 +77,132 @@ class ServerTest(unittest.TestCase):
         patcher = unittest.mock.patch.object(server, "fetch_json", side_effect=fake_fetch)
         self.web = patcher.start()  # tests never use the network
         self.addCleanup(patcher.stop)
-        server.store(weather_on="0", tests_on="0")
+        # most tests start with one text slide
+        self.save(slides=[self.text_slide(1)], kids=[], tests=[])
 
     def fetch(self, path, headers={}, body=None):
         with urlopen(Request(self.base + path, data=body, headers=headers)) as r:
             return r.headers, r.read()
 
-    def save(self, headers={}, **changes):
-        return self.fetch("/", headers, urlencode({**GOOD, **changes}).encode())
+    def post(self, path, data, headers={}):
+        return json.loads(self.fetch(path, headers, json.dumps(data).encode())[1])
 
-    def refused(self, code, headers={}, **changes):
+    def save(self, headers={}, **changes):
+        return self.post("/save", server.document() | changes, headers)
+
+    def refused(self, code, path, body, headers={}):
         with self.assertRaises(HTTPError) as caught:
-            self.save(headers, **changes)
+            self.fetch(path, headers, body if isinstance(body, bytes) else json.dumps(body).encode())
         self.assertEqual(caught.exception.code, code)
+        message = json.loads(caught.exception.read())["error"]
         caught.exception.close()
+        return message
+
+    def refused_save(self, code=400, **changes):
+        return self.refused(code, "/save", server.document() | changes)
+
+    def text_slide(self, number, text="Hallo", size="medium", **changes):
+        item = {"id": 1, "kind": "text", "text": text, "size": size, "x": 400, "y": 220}
+        return {"id": number, "type": "free", "hidden": False, "photo": None, "crop": 50, "items": [item]} | changes
+
+    def photo_slide(self, number, photo, **changes):
+        return self.text_slide(number, photo=photo, items=[]) | changes
+
+    def school_slide(self, number=8, hidden=False, **look):
+        return {"id": number, "type": "tests", "hidden": hidden, "look": TESTS_LOOK | look}
+
+    def weather_slide(self, number=9, hidden=False, **look):
+        return {"id": number, "type": "weather", "hidden": hidden, "look": WEATHER_LOOK | look}
+
+    def school_data(self, count=1, kids=1, **changes):
+        names = [{"id": number, "name": f"Kid {number}"} for number in range(1, kids + 1)]
+        tests = [{"id": number + 1, "kid": number % kids + 1, "subject": "Maths", "note": "",
+                  "date": (date.today() + timedelta(number)).isoformat()} | changes for number in range(count)]
+        return {"kids": names, "tests": tests}
+
+    def draw(self, slide, kids=(), tests=()):
+        return server.render(slide, list(kids), list(tests))
+
+    def old_database(self, pictures=0, **settings):
+        """A database of the page before slides."""
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        server.DB_PATH = Path(folder.name) / "old.db"
+        (Path(folder.name) / "pictures").mkdir()
+        with closing(sqlite3.connect(server.DB_PATH)) as db, db:
+            db.execute("CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT)")
+            db.execute("CREATE TABLE pictures (id INTEGER PRIMARY KEY AUTOINCREMENT, position INTEGER)")
+            db.execute("CREATE TABLE kids (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT)")
+            db.execute("CREATE TABLE tests (id INTEGER PRIMARY KEY AUTOINCREMENT, kid INTEGER,"
+                       " subject TEXT, date TEXT, note TEXT)")
+            db.executemany("INSERT INTO settings VALUES (?, ?)", settings.items())
+            for number in range(1, pictures + 1):
+                db.execute("INSERT INTO pictures (position) VALUES (?)", (number * 10,))
+                server.picture_path(number).write_bytes(picture_bytes())
+            db.execute("INSERT INTO kids (name) VALUES ('Kid A')")
+            db.execute("INSERT INTO tests (kid, subject, date, note) VALUES (1, 'Maths', '2000-01-01', 'old')")
+            db.execute("INSERT INTO tests (kid, subject, date, note) VALUES (1, 'Art', '2099-01-01', '')")
+
+    # ---- data of the old page
+
+    def test_old_data_becomes_slides(self):
+        self.old_database(pictures=2, message="Hallo\nzwei", size="large", minutes="45", text_pos="3", picture_pos="1",
+                          weather_pos="2", weather_on="0", tests_pos="4", current="picture", picture="2",
+                          battery="4.02", city="Ulm")
+        doc = server.document()
+        slides = doc["slides"]
+        self.assertEqual([(s["type"], s["hidden"], s.get("photo"), s.get("crop")) for s in slides],
+                         [("free", False, 1, 10), ("free", False, 2, 20), ("weather", True, None, None),
+                          ("free", False, None, 50), ("tests", False, None, None)])
+        self.assertEqual((slides[3]["items"][0]["text"], slides[3]["items"][0]["size"]), ("Hallo\nzwei", "large"))
+        self.assertEqual((doc["minutes"], doc["kids"]), (45, [{"id": 1, "name": "Kid A"}]))
+        self.assertEqual([test["subject"] for test in doc["tests"]], ["Maths", "Art"])
+        self.assertEqual(server.select(False)[0], slides[1])  # the device goes on where it was
+        self.assertEqual((server.load()["battery"], server.load()["city"]), ("4.02", "Ulm"))
+        self.assertEqual(server.document(), doc)  # once only
+        self.save(slides=slides[1:])
+        self.assertEqual(len(server.document()["slides"]), 4)
+        self.assertEqual(server.load()["message"], "Hallo\nzwei")  # the old settings stay
+        self.save(slides=server.document()["slides"])  # and what was converted can be saved again
+
+    def test_old_data_with_nothing_to_show(self):
+        self.old_database(message="", text_on="0", weather_on="0", tests_on="0")  # only pictures, but there are none
+        slides = server.document()["slides"]
+        self.assertEqual([slide["hidden"] for slide in slides], [False, True, True])
+        self.assertEqual(slides[0]["items"], [])
+        self.assertEqual(len(self.fetch("/image.raw")[1]), 48000)
+
+    def test_longest_old_message_still_fits(self):
+        self.old_database(message="W" * 1000, size="small")
+        self.save(minutes=30)
+
+    def test_old_database_is_converted_once_by_many_requests(self):
+        self.old_database(pictures=3)
+        threads = [threading.Thread(target=server.document) for _ in range(8)]
+        [thread.start() for thread in threads]
+        [thread.join() for thread in threads]
+        self.assertEqual(len(server.document()["slides"]), 6)
+
+    # ---- device
 
     def test_image_and_preview_are_the_same_picture(self):
-        headers, raw = self.fetch("/image.raw")
-        self.assertEqual(headers["Content-Length"], "48000")
-        _, png = self.fetch("/preview.png")
-        preview = Image.open(io.BytesIO(png))
-        self.assertEqual(preview.size, (800, 480))
-        # the minute in the footer may change between the two requests, so compare above it
-        self.assertEqual(preview.convert("1").tobytes()[: 440 * 100], raw[: 440 * 100])
-
-    def test_saved_text_is_kept_and_shown_safely(self):
-        _, page = self.save(message='Äpfel <b>"&\r\nzwei', minutes="45", size="large")
-        self.assertIn("Äpfel &lt;b&gt;&quot;&amp;\nzwei", page.decode())
-        self.assertEqual(server.load()["message"], 'Äpfel <b>"&\nzwei')
-        self.assertEqual(self.fetch("/image.raw")[0]["X-Sleep-Seconds"], "2700")
-        self.save(message="")
-        self.assertEqual(server.load()["message"], "")
-
-    def test_bad_input_changes_nothing(self):
-        self.save()
-        before = server.load()
-        for bad in ({"minutes": "0"}, {"minutes": "1441"}, {"minutes": "x"}, {"size": "huge"},
-                    {"message": "a" * 1001}, {"message": "a\n" * 200}):
-            self.refused(400, **{"message": "new", **bad})
-        self.refused(413, message="a" * 20000)
-        self.assertEqual(server.load(), before)
-
-    def test_other_websites_cannot_save(self):
-        self.refused(403, headers={"Origin": "http://evil.example"})
-        self.save(headers={"Origin": self.base})
-
-    def test_long_word_stays_inside_the_text_area(self):
-        for size in server.SIZES:
-            server.store(message="W" * 300, size=size)
-            image = server.render()
-            for x in (0, 799):
-                column = [image.getpixel((x, y)) for y in range(440)]
-                self.assertNotIn(0, column, f"{size} touches x={x}")  # white reads as 1 or 255
-            self.assertEqual(image.crop((0, 0, 800, 440)).getextrema()[0], 0, "text is drawn")
+        photo = self.upload(picture_bytes(color=(120, 120, 120)))["photo"]
+        server.refresh_weather()
+        slides = [self.text_slide(1), self.photo_slide(2, photo), self.weather_slide(), self.school_slide()]
+        self.save(slides=slides, **self.school_data(3))
+        server.refresh_weather()
+        for slide in slides[1:] + slides[:1]:
+            _, ahead = self.fetch("/preview.png")  # the next timed update
+            headers, raw = self.fetch("/image.raw", {"X-Wake": "timer"})
+            self.assertEqual((headers["Content-Length"], headers["Content-Type"]), ("48000", "application/octet-stream"))
+            _, saved = self.fetch(f"/preview.png?slide={slide['id']}")
+            edited = base64.b64decode(self.post("/preview", self.school_data(3) | {"slide": slide})["png"])
+            for png in (ahead, saved, edited):
+                picture = Image.open(io.BytesIO(png))
+                self.assertEqual(picture.size, (800, 480))
+                # the minute in the footer may change between the requests, so compare above it
+                self.assertEqual(picture.convert("1").tobytes()[: 460 * 100], raw[: 460 * 100], slide["type"])
+            self.assertIn(0, [byte >> 7 for byte in raw[: 460 * 100]], slide["type"])
 
     def test_device_report_is_kept(self):
         self.fetch("/image.raw", {"X-Battery": "4.02", "X-Wake": "button"})
@@ -124,107 +211,256 @@ class ServerTest(unittest.TestCase):
         for bad in ("abc", "nan", "99"):
             self.fetch("/image.raw", {"X-Battery": bad})
         self.assertEqual(server.load()["battery"], "4.02")
+        state = json.loads(self.fetch("/state")[1])
+        self.assertEqual((state["battery"], state["low"], bool(state["seen"])), (4.02, False, True))
 
     def test_low_battery_is_shown(self):
         normal = self.fetch("/image.raw", {"X-Battery": "4.0"})[1]
         low = self.fetch("/image.raw", {"X-Battery": "3.3"})[1]
         self.assertNotEqual(normal, low)
-
-    def upload(self, data=None, headers={}):
-        return self.fetch("/upload", headers, data or picture_bytes())
-
-    def upload_refused(self, code, data=None, headers={}):
-        with self.assertRaises(HTTPError) as caught:
-            self.upload(data, headers)
-        self.assertEqual(caught.exception.code, code)
-        caught.exception.close()
+        self.assertTrue(json.loads(self.fetch("/state")[1])["low"])
 
     def wake(self, reason):
         self.fetch("/image.raw", {"X-Wake": reason} if reason else {})
-        settings = server.load()
-        return settings["current"], settings["picture"]
+        return int(server.load()["slide"])
 
-    def pixel(self, query, xy):
-        _, png = self.fetch("/preview.png?" + query)
-        return Image.open(io.BytesIO(png)).convert("L").getpixel(xy)
-
-    def test_only_timer_and_button_move_to_the_next_screen(self):
-        self.upload()
-        self.upload()
-        first, second = [str(number) for number, _ in server.pictures()]
-        self.assertEqual(self.wake("power")[0], "text")
-        self.assertEqual(self.wake(None)[0], "text")
+    def test_only_timer_and_button_move_to_the_next_slide(self):
+        self.save(slides=[self.text_slide(1), self.text_slide(2), self.text_slide(3, hidden=True), self.text_slide(4)])
+        self.assertEqual(self.wake("power"), 1)
         self.fetch("/preview.png")
-        self.assertEqual(self.wake("timer"), ("picture", first))
-        self.assertEqual(self.wake("power"), ("picture", first))
-        self.assertEqual(self.wake("button")[0], "text")
-        self.assertEqual(self.wake("timer"), ("picture", second))
+        self.fetch("/state")
+        self.assertEqual([self.wake(reason) for reason in (None, "timer", "power", "button", "timer")], [1, 2, 2, 4, 1])
+        self.assertEqual(self.fetch("/image.raw")[0]["X-Sleep-Seconds"], "3600")
+        self.save(minutes=45)
+        self.assertEqual(self.fetch("/image.raw")[0]["X-Sleep-Seconds"], "2700")
 
-    def test_order_off_switch_and_empty_pictures(self):
-        self.assertEqual(self.wake("timer")[0], "text")  # no picture yet
-        self.upload()
-        self.save(text_pos="2", picture_pos="1")
-        self.assertEqual(server.active(server.load(), server.pictures()), ["picture", "text"])
-        self.save(text_on="")
-        self.assertEqual(self.wake("timer")[0], "picture")
-        self.assertEqual(self.wake("timer")[0], "picture")
-        self.refused(400, text_on="", picture_on="")
+    def test_moved_hidden_and_deleted_slides_do_not_break_the_order(self):
+        one, two, three = (self.text_slide(number) for number in (1, 2, 3))
+        self.save(slides=[one, two, three])
+        self.assertEqual([self.wake("power"), self.wake("timer")], [1, 2])
+        self.save(slides=[one, three])  # 2 is on the device: 3 took its place and is next
+        self.assertEqual(json.loads(self.fetch("/state")[1])["next"], 3)
+        self.assertEqual(self.wake("timer"), 3)
+        self.save(slides=[three, one, two])
+        self.assertEqual(self.wake("timer"), 1)
+        self.save(slides=[three, one | {"hidden": True}, two])
+        self.assertEqual(self.wake("power"), 2)
+        self.save(slides=[three])
+        self.assertEqual([self.wake("timer"), self.wake("timer")], [3, 3])
+
+    # ---- saving
+
+    def test_saved_document_comes_back(self):
+        text = 'Äpfel <b>"&\nzwei'
+        photo = self.upload()["photo"]
+        slides = [self.text_slide(5, text, "huge", photo=photo, crop=0), self.weather_slide(view="simple", show=["sun"]),
+                  self.school_slide(style="table", gap="Large", rows="Wide", side=True, cols=["note", "date"])]
+        slides[0]["items"].append({"id": 2, "kind": "symbol", "text": "★", "size": "small", "x": 0, "y": 480})
+        data = self.school_data(2, 2)
+        version = server.document()["version"]
+        state = self.save(slides=slides, minutes=1440, **data)
+        self.assertEqual(state["version"], version + 1)
+        for source in (state, json.loads(self.fetch("/state")[1])):
+            self.assertEqual({name: source[name] for name in ("slides", "minutes", "kids", "tests")},
+                             {"slides": slides, "minutes": 1440, **data})
+        self.assertEqual(state["photos"], {str(photo): [800, 480]})
+
+    def test_bad_input_changes_nothing(self):
+        self.save(slides=[self.text_slide(1), self.weather_slide(), self.school_slide()], **self.school_data(1))
+        before = server.document()
+        good = self.text_slide(1)
+        item = good["items"][0]
+        many = [item | {"id": number} for number in range(1, 32)]
+        for bad in (good | {"id": 0}, good | {"id": "1"}, good | {"id": True}, good | {"id": 2**53},
+                    good | {"type": "html"}, good | {"photo": 99}, good | {"photo": "../x"}, good | {"crop": 101},
+                    good | {"crop": -1}, good | {"items": many}, good | {"items": [item, item]}, good | {"items": None},
+                    good | {"hidden": True},
+                    *(good | {"items": [item | change]} for change in (
+                        {"x": 801}, {"x": -1}, {"y": 481}, {"x": 1.5}, {"size": "giant"}, {"kind": "link"},
+                        {"text": "a" * 1001}, {"text": "a\n" * 200}, {"text": 5}, {"text": "\ud800"},
+                        {"kind": "symbol", "text": "★★"}, {"kind": "symbol", "text": ""})),
+                    self.weather_slide(view="x"), self.weather_slide(show=["x"]), self.weather_slide(show=["sun", "sun"]),
+                    self.school_slide(cols=[]), self.school_slide(cols=["date", "date"]), self.school_slide(cols="date"),
+                    self.school_slide(gap="Huge"), self.school_slide(rows=3), {}, [], None, "x"):
+            self.assertTrue(self.refused_save(slides=[bad]), bad)
+        for bad in ([], [good, good], [self.weather_slide(1), self.weather_slide(2)],
+                    [self.school_slide(1), self.school_slide(2)], [self.text_slide(n) for n in range(1, 62)]):
+            self.refused_save(slides=bad)
+        for minutes in (0, 1441, "60", None, 1.5):
+            self.refused_save(minutes=minutes)
+        for body in (b"", b"{", b"[]", b"null", b"\xff", b"[" * 5000):
+            self.refused(400, "/save", body)
+            self.refused(400, "/preview", body)
+        self.refused(413, "/save", b" " * (server.MAX_BODY + 1))
+        self.assertEqual(server.document(), before)
+        self.save(slides=[self.text_slide(n) for n in range(1, 61)], minutes=1)  # exactly on the limits
+        self.save(slides=[good | {"items": many[:30]}], minutes=1440)
+
+    def test_bad_school_input_changes_nothing(self):
+        good = self.school_data(1)
+        self.save(**good)
+        before = server.document()
+        test, kid = good["tests"][0], good["kids"][0]
+        for bad in ({"date": "2099-13-01"}, {"date": "x"}, {"date": None}, {"subject": "  "}, {"subject": "x" * 41},
+                    {"note": "x" * 81}, {"kid": 999}, {"id": 0}, {"id": None}):
+            self.refused_save(tests=[test | bad])
+        self.refused_save(tests=[test, test])
+        self.refused_save(tests=self.school_data(201)["tests"])
+        for bad in ([{"id": 1, "name": " "}], [{"id": 1, "name": "x" * 31}], [kid, kid], self.school_data(0, 9)["kids"]):
+            self.refused_save(kids=bad)
+        self.refused_save(kids=[])  # the test would belong to nobody
+        self.assertEqual(server.document(), before)
+        self.save(**self.school_data(200, 8, subject="x" * 40, note="x" * 80))
+
+    def test_two_pages_cannot_overwrite_each_other(self):
+        first = second = server.document()
+        self.post("/save", first | {"minutes": 10})
+        self.refused(409, "/save", second | {"minutes": 20})
+        self.assertEqual(server.document()["minutes"], 10)
+
+    def test_other_websites_cannot_save(self):
+        evil = {"Origin": "http://evil.example"}
+        for path in ("/save", "/preview", "/city", "/upload"):
+            self.refused(403, path, server.document(), evil)
+        self.save(headers={"Origin": self.base})
+
+    def test_page_is_complete(self):
+        page = self.fetch("/")[1].decode()
+        for credit in ("https://open-meteo.com/", "https://creativecommons.org/licenses/by/4.0/", "https://www.geonames.org"):
+            self.assertIn(credit, page)
+        symbols = re.search(r"const SYMBOLS = \{(.*?)\n\};", page, re.S)[1]
+        self.assertEqual("".join(re.findall(r'^  "(.)":', symbols, re.M)), server.SYMBOLS)
+        self.assertNotRegex(page, r'(src|href)="https?://[^"]+\.(js|css|woff2?)')  # works without the internet
+
+    # ---- texts and symbols
+
+    def test_text_stays_on_the_screen(self):
+        for size in server.SIZES:
+            for text, x, y in (("W" * 300, 400, 220), ("Hallo", 0, 0), ("Hallo", 800, 480)):
+                slide = self.text_slide(1, text, size)
+                slide["items"][0].update(x=x, y=y)
+                left, top, width, height = self.box(slide)
+                self.assertTrue(left >= 0 and top >= 0 and left + width <= 800 and top + height <= 480, (size, x))
+                image = self.draw(slide)
+                for edge in (0, 799):
+                    column = [image.getpixel((edge, line)) for line in range(460)]
+                    self.assertNotIn(0, column, f"{size} touches x={edge}")  # white reads as 1 or 255
+                self.assertEqual(image.crop((0, 0, 800, 460)).getextrema()[0], 0, "text is drawn")
+
+    def box(self, slide):
+        x, y, width, height = self.post("/preview", {"kids": [], "tests": [], "slide": slide})["boxes"]["1"]
+        return x - width / 2, y - height / 2, width, height
+
+    def test_symbols_are_drawn_in_their_box(self):
+        for symbol in server.SYMBOLS:
+            slide = self.text_slide(1, items=[{"id": 1, "kind": "symbol", "text": symbol, "size": "large", "x": 400, "y": 200}])
+            left, top, right, bottom = Image.eval(self.draw(slide).convert("L").crop((0, 0, 800, 460)),
+                                                  lambda value: 255 - value).getbbox()
+            self.assertLessEqual(max(abs(left + right - 800), abs(top + bottom - 400)), 4, symbol)
+            self.assertAlmostEqual(max(right - left, bottom - top), 80, delta=3, msg=symbol)
+
+    def test_empty_text_and_text_on_a_photo(self):
+        photo = self.upload(picture_bytes(color="black"))["photo"]
+        plain = self.draw(self.photo_slide(1, photo))
+        self.assertEqual(plain.tobytes()[: 460 * 100], self.draw(self.text_slide(1, " ", photo=photo)).tobytes()[: 460 * 100])
+        image = self.draw(self.text_slide(1, "Hallo", photo=photo))
+        self.assertEqual({image.getpixel((400, y)) > 0 for y in (100, 400)}, {False})
+        left, top, width, _ = self.box(self.text_slide(1, "Hallo", photo=photo))
+        self.assertTrue(image.getpixel((round(left + width / 2), round(top) + 2)))  # a white field behind the text
+
+    def test_font_has_german_letters(self):
+        font = server.load_font(40)
+        missing = bytes(font.getmask("\uffff"))
+        for letter in "ÄÖÜäöüß…°–" + server.SYMBOLS:
+            self.assertNotEqual(bytes(font.getmask(letter)), missing, letter)
+
+    # ---- photos
+
+    def upload(self, data=None, headers={}):
+        return json.loads(self.fetch("/upload", headers, data or picture_bytes())[1])
+
+    def stored(self):
+        with closing(server.connect()) as db:
+            return server.picture_numbers(db)
 
     def test_phone_rotation_and_transparency(self):
         exif = Image.Exif()
         exif[0x0112] = 6  # rotate 90 degrees clockwise to show
-        self.upload(picture_bytes((960, 480), kind="JPEG", black_box=(0, 0, 480, 480), exif=exif))
-        with Image.open(server.picture_path(server.pictures()[0][0])) as stored:
+        answer = self.upload(picture_bytes((960, 480), kind="JPEG", black_box=(0, 0, 480, 480), exif=exif))
+        self.assertEqual(answer["size"], [800, 1600])
+        with Image.open(server.picture_path(answer["photo"])) as stored:
             self.assertEqual(stored.size, (800, 1600))
             self.assertLess(stored.getpixel((400, 100)), 20)
             self.assertGreater(stored.getpixel((400, 1500)), 235)
-        self.upload(picture_bytes(color=(0, 0, 0, 0), mode="RGBA"))
-        with Image.open(server.picture_path(server.pictures()[1][0])) as stored:
+            self.assertFalse(stored.getexif())
+        with Image.open(server.picture_path(self.upload(picture_bytes(color=(0, 0, 0, 0), mode="RGBA"))["photo"])) as stored:
             self.assertEqual(stored.getpixel((400, 240)), 255)
 
-    def test_slider_moves_the_crop_and_delete_removes(self):
-        self.upload(picture_bytes((800, 1600), black_box=(0, 0, 800, 800)))
-        number = server.pictures()[0][0]
-        for position, expected in (("0", 0), ("100", 255)):
-            self.fetch("/picture", body=urlencode({"id": number, "position": position, "action": "save"}).encode())
-            self.assertEqual(self.pixel(f"picture={number}", (400, 100)), expected)
-        path = server.picture_path(number)
-        self.fetch("/picture", body=urlencode({"id": number, "position": "0", "action": "delete"}).encode())
-        self.assertEqual(server.pictures(), [])
-        self.assertFalse(path.exists())
+    def test_crop_moves_the_photo(self):
+        photo = self.upload(picture_bytes((800, 1600), black_box=(0, 0, 800, 800)))["photo"]
+        for crop, white in ((0, False), (100, True)):
+            image = self.draw(self.photo_slide(1, photo, crop=crop))
+            self.assertEqual(bool(image.getpixel((400, 100))), white)
+
+    def test_lost_photo_file_does_not_stop_the_device(self):
+        photo = self.upload()["photo"]
+        self.save(slides=[self.photo_slide(1, photo)])
+        server.picture_path(photo).unlink()
+        self.assertEqual(len(self.fetch("/image.raw")[1]), 48000)
+        self.fetch("/state")
 
     def test_bad_pictures_are_refused(self):
-        self.upload_refused(400, b"not a picture")
-        self.upload_refused(400, picture_bytes((900, 100)))
-        self.upload_refused(400, picture_bytes(kind="GIF"))
-        self.upload_refused(400, picture_bytes()[:100])
-        self.upload_refused(403, headers={"Origin": "http://evil.example"})
+        for bad in (b"not a picture", picture_bytes((900, 100)), picture_bytes(kind="GIF"), picture_bytes()[:100]):
+            self.refused(400, "/upload", bad)
         with unittest.mock.patch.object(server, "MAX_UPLOAD", 100):
-            self.upload_refused(413)
-        self.assertEqual(server.pictures(), [])
+            self.refused(413, "/upload", picture_bytes())
+        with unittest.mock.patch.object(server, "MAX_PIXELS", 800 * 480 - 1):
+            self.refused(400, "/upload", picture_bytes())
+        self.assertEqual(self.stored(), set())
 
-    def test_picture_preview_is_what_the_device_gets(self):
-        self.upload(picture_bytes(color=(120, 120, 120)))
-        _, png = self.fetch("/preview.png")  # the next timed update
-        _, raw = self.fetch("/image.raw", {"X-Wake": "timer"})
-        preview = Image.open(io.BytesIO(png)).convert("1").tobytes()
-        self.assertEqual(preview[: 440 * 100], raw[: 440 * 100])
-        self.assertIn(0x00, [byte & 0x80 for byte in raw[: 440 * 100]])  # grey became dots
+    def test_removed_photos_stay_for_undo_and_then_go(self):
+        first, second = self.upload()["photo"], self.upload()["photo"]
+        both = [self.photo_slide(1, first), self.photo_slide(2, second)]
+        self.save(slides=both)
+        for number in (first, second):
+            os.utime(server.picture_path(number), (0, 0))  # uploaded long ago
+        self.save(slides=both[:1])
+        server.remove_unused_pictures()
+        self.assertEqual(self.stored(), {first, second})
+        self.save(slides=both)  # Undo
+        self.save(slides=both[:1])
+        os.utime(server.picture_path(second), (time.time() - server.PICTURE_GRACE - 1,) * 2)
+        server.remove_unused_pictures()
+        self.assertEqual(self.stored(), {first})
+        self.assertFalse(server.picture_path(second).exists())
+        self.refused_save(slides=both)
 
-    def set_city(self, city):
-        return self.fetch("/city", body=urlencode({"city": city}).encode())
+    def test_photo_limit_makes_room_first(self):
+        with unittest.mock.patch.object(server, "MAX_PICTURES", 2):
+            first, second = self.upload()["photo"], self.upload()["photo"]
+            self.refused(400, "/upload", picture_bytes())  # both can be waiting for their slide
+            self.save(slides=[self.photo_slide(1, first)])
+            os.utime(server.picture_path(second), (0, 0))
+            third = self.upload()["photo"]
+            self.assertEqual(self.stored(), {first, third})
 
-    def test_weather_screen_is_in_the_rotation_and_never_fetches(self):
-        server.store(weather_on="1", weather_pos="3")
+    # ---- weather
+
+    def test_weather_slide_is_in_the_rotation_and_never_fetches(self):
+        self.save(slides=[self.text_slide(1), self.weather_slide()])
         server.refresh_weather()
         self.web.reset_mock()
-        self.assertEqual(self.wake("timer")[0], "weather")
+        self.assertEqual(self.wake("timer"), 9)
         self.assertEqual(len(self.fetch("/image.raw")[1]), 48000)
-        self.assertIn(b"Open-Meteo", self.fetch("/")[1])
+        self.fetch("/state")
         self.web.assert_not_called()
 
     def test_refresh_is_cached_and_a_failure_keeps_the_old_forecast(self):
-        server.store(weather_on="1")
+        server.refresh_weather()
+        self.save(slides=[self.text_slide(1), self.weather_slide(hidden=True)])
+        server.refresh_weather()
+        self.web.assert_not_called()  # nobody looks at it
+        self.save(slides=[self.weather_slide()])
         server.refresh_weather()
         server.refresh_weather()
         self.assertEqual(self.web.call_count, 1)
@@ -237,123 +473,119 @@ class ServerTest(unittest.TestCase):
         server.refresh_weather()
         self.assertEqual(server.load()["forecast"], before)
 
-    def test_past_days_and_missing_values(self):
-        forecast = server.parse_forecast(FORECAST)
-        self.assertEqual([day[0] for day in server.upcoming(forecast, "2026-12-28")],
-                         ["2026-12-28", "2026-12-29", "2026-12-30"])
-        self.assertEqual(server.degrees(None), "?")
-        self.assertEqual(server.degrees(-0.4), "0°")
-        self.assertEqual(server.condition(1234), "Unknown")
-        # no forecast yet, then one full of nulls
-        empty = server.render("weather").tobytes()
-        server.store(forecast=json.dumps({"time": "x", "now": None, "code": None,
-                                          "days": [["2099-01-01", None, None, None, None]]}),
+    def test_forecast_of_the_old_program_is_replaced(self):
+        server.store(forecast=json.dumps({"time": "x", "now": 5, "code": 3, "days": [["2099-01-01", 3, 8, 4, 5]]}),
                      fetched=str(time.time()))
-        self.assertNotEqual(server.render("weather").tobytes(), empty)
+        self.save(slides=[self.weather_slide()])
+        self.draw(self.weather_slide())
+        server.refresh_weather()
+        self.assertEqual(self.web.call_count, 1)
+        self.assertIsNotNone(server.stored_forecast(server.load()))
+
+    def test_every_weather_style_with_full_missing_and_late_data(self):
+        empty = self.draw(self.weather_slide()).tobytes()
+        full = server.parse_forecast(FORECAST)
+        nothing = full | {"now": None, "code": None, "feels": None, "wind": None, "is_day": None,
+                          "days": [[day[0]] + [None] * 6 for day in full["days"]],
+                          "hours": [[hour[0]] + [None] * 4 for hour in full["hours"]]}
+        for view in server.WEATHER_VIEWS:
+            pictures = set()
+            for forecast, age in ((full, 0), (nothing, 0), (full, server.WEATHER_LATE + 60)):
+                server.store(forecast=json.dumps(forecast), fetched=str(time.time() - age))
+                for show in ([], list(server.WEATHER_FACTS)):
+                    image = self.draw(self.weather_slide(view=view, show=show))
+                    pictures.add(image.tobytes())
+                    self.assertNotIn(0, [image.getpixel((799, y)) for y in range(460)], view)
+            self.assertEqual(len(pictures - {empty}), 6, view)
+        server.store(fetched=str(time.time() - server.WEATHER_EXPIRED - 1))
+        self.assertEqual(self.draw(self.weather_slide()).tobytes()[:46000], empty[:46000])
+
+    def test_weather_details(self):
+        forecast = server.parse_forecast(FORECAST)
+        self.assertEqual([day[0] for day in server.upcoming(forecast, DAYS[1])], DAYS[1:])
+        self.assertEqual([server.degrees(value) for value in (None, -0.4, 5.6)], ["?", "0°", "6°"])
+        self.assertEqual((server.percent(None), server.percent(0)), ("?", "0%"))
+        self.assertEqual(server.condition(1234), "Unknown")
+        kinds = {0: "sun", 2: "part", 3: "cloud", 45: "fog", 61: "rain", 81: "rain", 75: "snow", 86: "snow", 95: "storm",
+                 None: "cloud"}
+        self.assertEqual({code: server.icon_kind(code) for code in kinds}, kinds)
+        self.assertEqual([server.icon_kind(code, 0) for code in (0, 2, 3)], ["moon", "part-night", "cloud"])
+        masks = {server.icon_mask(kind, 72).tobytes() for kind in {*kinds.values(), "moon", "part-night"}}
+        self.assertEqual(len(masks), 9)
 
     def test_city_change(self):
-        self.set_city("Tübingen")
+        self.assertEqual(self.post("/city", {"city": "Tübingen"}),
+                         {"city": "Tübingen", "place": "Tübingen, Baden-Württemberg, Deutschland"})
         settings = server.load()
         self.assertEqual((settings["city"], settings["lat"]), ("Tübingen", "48.52"))
-        self.assertEqual(settings["place"], "Tübingen, Baden-Württemberg, Deutschland")
         self.assertTrue(settings["forecast"])
-        for answer in (lambda url: {}, OSError("offline")):
+        self.refused(400, "/city", {"city": " "})
+        self.refused(400, "/city", {"city": "x" * 81})
+        for answer, reason in ((lambda url: {}, "not found"), (OSError("offline"), "did not answer")):
             self.web.side_effect = answer
-            with self.assertRaises(HTTPError) as caught:
-                self.set_city("Nowhere")
-            self.assertEqual(caught.exception.code, 400)
-            caught.exception.close()
+            self.assertIn(reason, self.refused(400, "/city", {"city": "Nowhere"}))
         self.assertEqual(server.load(), settings)
 
-    def post(self, path, **fields):
-        return self.fetch(path, body=urlencode(fields).encode())
+    # ---- school tests
 
-    def add_kid(self, name="Kid A"):
-        self.post("/kid", action="add", name=name)
-        return server.school()[0][-1][0]
-
-    def add_test(self, kid, days=3, subject="Maths", note=""):
-        day = (date.today() + timedelta(days)).isoformat()
-        self.post("/test", action="save", id="", kid=kid, date=day, subject=subject, note=note)
-        return server.school()[1]
-
-    def refused_post(self, path, **fields):
-        with self.assertRaises(HTTPError) as caught:
-            self.post(path, **fields)
-        self.assertEqual(caught.exception.code, 400)
-        caught.exception.close()
-
-    def test_school_screen_hides_past_tests_and_sorts_by_date(self):
-        server.store(tests_on="1")
-        self.assertEqual(self.wake("timer")[0], "text")  # no tests: the screen is skipped
-        kid = self.add_kid()
-        self.add_test(kid, 9, "Later")
-        self.add_test(kid, 0, "Today")
-        with closing(server.connect()) as db, db:  # a past date cannot be entered, it becomes past
-            db.execute("INSERT INTO tests (kid, subject, date, note) VALUES (?, 'Old', '2000-01-01', '')", (kid,))
-        self.assertEqual([test["subject"] for test in server.upcoming_tests()], ["Today", "Later"])
-        self.assertEqual(self.wake("timer")[0], "tests")
+    def test_past_tests_are_hidden_and_an_empty_slide_is_skipped(self):
+        self.save(slides=[self.text_slide(1), self.school_slide()])
+        self.assertEqual(self.wake("timer"), 1)
+        data = self.school_data(3)
+        for test, day, subject in zip(data["tests"], (9, -1, 0), ("Later", "Old", "Today")):
+            test.update(date=(date.today() + timedelta(day)).isoformat(), subject=subject)
+        self.save(**data)
+        tests = server.document()["tests"]
+        self.assertEqual([test["subject"] for test in server.upcoming_tests(tests)], ["Today", "Later"])
+        self.assertEqual(self.wake("timer"), 8)
         self.assertEqual([server.days_left(n) for n in (0, 1, 9)], ["today", "tomorrow", "in 9 days"])
-        self.assertIn("<details>", self.fetch("/")[1].decode())
+        self.save(slides=[self.school_slide()], tests=[])  # nothing else to show
+        self.assertEqual(self.wake("timer"), 8)
 
-    def test_school_text_is_safe(self):
-        kid = self.add_kid('Jürgen <"&>')
-        self.add_test(kid, subject="Deutsch", note="line one\r\nline two " + "x" * 50)
-        self.assertNotIn("\n", server.school()[1][0]["note"])
-        self.assertIn("Jürgen &lt;&quot;&amp;&gt;", self.fetch("/")[1].decode())
-        server.render("tests")
+    def test_school_text_is_one_line(self):
+        data = self.school_data(1, note="line one\r\nline two " + "x" * 50)
+        self.save(kids=[{"id": 1, "name": ' Jürgen  <"&>'}], tests=data["tests"])
+        doc = server.document()
+        self.assertEqual((doc["kids"][0]["name"], doc["tests"][0]["note"]), ('Jürgen <"&>', "line one line two " + "x" * 50))
 
-    def test_edit_and_delete(self):
-        first, second = self.add_kid("Kid A"), self.add_kid("Kid B")
-        number = self.add_test(first)[0]["id"]
-        self.add_test(second)
-        day = (date.today() + timedelta(5)).isoformat()
-        self.post("/test", action="save", id=number, kid=second, date=day, subject="Art", note="bring paint")
-        changed = [test for test in server.school()[1] if test["id"] == number][0]
-        self.assertEqual((changed["kid"], changed["subject"], changed["date"]), (second, "Art", day))
-        self.post("/test", action="delete", id=number)
-        self.assertEqual(len(server.school()[1]), 1)
-        self.post("/kid", action="delete", id=second)
-        self.assertEqual(server.school(), ([(first, "Kid A")], []))
+    def test_every_tests_layout_stays_on_the_slide(self):
+        data = self.school_data(30, 3, subject="W" * 40, note="W" * 80)
+        for style in ("list", "table"):
+            for rows in server.ROW_HEIGHTS:
+                for gap in server.KID_GAPS:
+                    for side in (False, True):
+                        for cols in (["date", "days", "subject", "note"], ["kid", "subject", "date"], ["note"]):
+                            look = TESTS_LOOK | {"style": style, "rows": rows, "gap": gap, "side": side, "cols": cols}
+                            placed, more, end = server.place_tests(data["kids"], data["tests"], look)
+                            shown = sorted(test["id"] for _, tests, _, _ in placed for test in tests)
+                            self.assertEqual(shown, list(range(1, 31 - more)), look)  # the soonest ones
+                            self.assertLessEqual(end + (server.row_height(look) if more else 0), 460, look)
+                            image = self.draw({"type": "tests", "look": look}, **data)
+                            dots = Image.eval(image.convert("L").crop((0, 0, 800, 462)), lambda value: 255 - value).getbbox()
+                            self.assertTrue(dots[2] <= 786 and dots[3] <= 461, (look, dots))
 
-    def test_bad_school_input_changes_nothing(self):
-        kid = self.add_kid()
-        self.add_test(kid)
-        before = server.school()
-        good = {"action": "save", "id": "", "kid": kid, "date": "2099-01-01", "subject": "Maths", "note": ""}
-        for bad in ({"date": "2099-13-01"}, {"date": "2000-01-01"}, {"subject": "  "}, {"subject": "x" * 41},
-                    {"note": "x" * 81}, {"kid": 999}, {"id": 999}, {"action": "drop"}):
-            self.refused_post("/test", **{**good, **bad})
-        for bad in ({"action": "add", "name": " "}, {"action": "add", "name": "x" * 31},
-                    {"action": "delete", "id": 999}):
-            self.refused_post("/kid", **bad)
-        self.assertEqual(server.school(), before)
+    def test_spacing_moves_the_second_kid(self):
+        data = self.school_data(4, 2)
 
-    def test_too_many_tests_keep_the_soonest_and_count_the_rest(self):
-        kids = [self.add_kid(f"Kid {letter}") for letter in "ABC"]
-        for number in range(30):
-            self.add_test(kids[number % 3], number, "W" * 40, "W" * 80)
-        rows, more = server.test_rows(server.upcoming_tests())
-        shown = [test for _, tests in rows for test in tests]
-        self.assertGreater(more, 0)
-        self.assertEqual(len(shown) + more, 30)
-        soonest = [test["id"] for test in server.upcoming_tests()[: len(shown)]]
-        self.assertEqual(sorted(test["id"] for test in shown), sorted(soonest))
-        image = server.render("tests")
-        self.assertNotIn(0, [image.getpixel((x, y)) for y in range(432, 443) for x in range(800)])
-        self.assertNotIn(0, [image.getpixel((799, y)) for y in range(440)])
+        def second(**look):
+            return server.place_tests(data["kids"], data["tests"], TESTS_LOOK | look)[0][1][2:]
 
-    def test_font_has_german_letters(self):
-        font = server.load_font(40)
-        missing = bytes(font.getmask("\uffff"))
-        for letter in "ÄÖÜäöüß":
-            self.assertNotEqual(bytes(font.getmask(letter)), missing, letter)
+        self.assertEqual([second(gap=gap)[1] - second(gap="None")[1] for gap in server.KID_GAPS], [0, 12, 24, 48])
+        self.assertEqual([second(rows=rows)[1] - second(rows="Tight")[1] for rows in server.ROW_HEIGHTS], [0, 12, 32, 56])
+        self.assertEqual(second(side=True), (408, 10))
+
+    def test_long_texts_give_way_before_dates(self):
+        columns = ["date", "subject", "days", "note"]
+        self.assertEqual(server.column_widths([130, 300, 110, 500], columns, 768), [130, 264, 110, 264])
+        self.assertEqual(sum(server.column_widths([300, 60, 300, 60], columns, 376)), 376)
 
     def test_unknown_path_is_404(self):
-        with self.assertRaises(HTTPError) as caught:
-            urlopen(self.base + "/nope")
-        self.assertEqual(caught.exception.code, 404)
-        caught.exception.close()
+        for path in ("/nope", "/preview.png?slide=99", "/preview.png?slide=x"):
+            with self.assertRaises(HTTPError) as caught:
+                self.fetch(path)
+            self.assertEqual(caught.exception.code, 404)
+            caught.exception.close()
+        self.refused(404, "/kid", b"")
 
 
 if __name__ == "__main__":

@@ -1,0 +1,808 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>TRMNL</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+:root{color-scheme:light dark;--desk:light-dark(#d9d9d9,#1b1b1b);--pane:light-dark(#fff,#282828);--ink:light-dark(#161616,#f1f1f1);--soft:light-dark(#575757,#b4b4b4);--line:light-dark(#c4c4c4,#484848);--act:light-dark(#1746c9,#9db8ff);--on:light-dark(#fff,#0d1a40);--tint:light-dark(#e6ecff,#2d3a62);--bad:light-dark(#b3201a,#ff9d96)}
+*{box-sizing:border-box;min-width:0}
+[hidden]{display:none!important}
+body{margin:0;background:var(--desk);color:var(--ink);font:16px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif;overflow-x:clip}
+h1{font-size:22px;margin:0;line-height:1.1}
+h2{font-size:18px;margin:0 0 10px}
+h3{font-size:16px;margin:20px 0 4px}
+p{margin:0 0 12px}
+.soft{color:var(--soft);font-size:14px}
+button,input,select,textarea{font:inherit;color:inherit}
+button,select,input:not([type=range]){min-height:44px;border:1px solid var(--line);border-radius:6px;background:var(--pane);padding:0 12px}
+button{cursor:pointer}
+button:hover:not(:disabled){background:var(--tint)}
+button:disabled{opacity:.45;cursor:default}
+button.main{background:var(--act);border-color:var(--act);color:var(--on);font-weight:600}
+button.main:hover{background:var(--act);filter:brightness(1.12)}
+button.bad{color:var(--bad)}
+button[aria-pressed=true]{background:var(--tint);border-color:var(--act);color:var(--act);font-weight:600}
+textarea{width:100%;padding:10px 12px;border:1px solid var(--line);border-radius:6px;background:var(--pane);resize:vertical}
+input[type=range]{width:100%;height:44px;accent-color:var(--act)}
+:focus-visible{outline:3px solid var(--act);outline-offset:2px}
+label{display:block;font-size:14px;color:var(--soft)}
+label>input,label>select,label>textarea{display:block;width:100%;margin-top:3px;color:var(--ink);font-size:16px}
+header{background:var(--pane);border-bottom:1px solid var(--line);padding:10px 16px;display:flex;flex-wrap:wrap;align-items:center;gap:8px 24px}
+#rate{display:flex;align-items:center;gap:8px;color:var(--ink);font-size:16px}
+#rate select{width:auto;margin:0}
+#state{margin-left:auto}
+#state.bad{color:var(--bad);font-weight:600}
+main{display:grid;grid-template-columns:216px minmax(0,1fr) 350px;grid-template-rows:minmax(0,1fr);height:calc(100dvh - 65px)}
+nav{background:var(--pane);border-right:1px solid var(--line);display:flex;flex-direction:column;position:relative;z-index:4}
+#new{margin:12px}
+#strip{list-style:none;margin:0;padding:2px 12px 12px;overflow:auto;flex:1}
+#strip li{display:grid;grid-template-columns:22px minmax(0,1fr);padding:5px 0;font-size:14px;border-block:3px solid transparent}
+#strip li.over{border-top-color:var(--act)}
+#strip li.under{border-bottom-color:var(--act)}
+#strip button{padding:3px;min-height:0;border:3px solid transparent;border-radius:6px;background:none;text-align:left;display:block}
+#strip button[aria-current=true]{border-color:var(--act)}
+#strip img{width:100%;aspect-ratio:5/3;display:block;background:#fff;border:1px solid var(--line)}
+#strip .off img{opacity:.3}
+#strip small{font-size:13px;color:var(--soft);display:flex;justify-content:space-between;padding-top:2px;gap:4px}
+#strip small span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#strip b{color:var(--act)}
+#menu{position:absolute;top:60px;left:12px;z-index:5;width:250px;background:var(--pane);border:1px solid var(--line);border-radius:8px;box-shadow:0 8px 24px #0005;padding:6px}
+#menu button{display:block;width:100%;border:0;text-align:left;padding:7px 10px}
+#menu small{display:block;color:var(--soft);font-size:13px}
+#work{overflow:auto;padding:12px 20px 20px;display:flex;flex-direction:column;gap:12px}
+.bar{display:flex;flex-wrap:wrap;gap:6px}
+#acts{justify-content:center}
+#stage{position:relative;width:100%;max-width:calc((100dvh - 220px)*5/3);margin:0 auto;flex:none;border:1px solid var(--line);box-shadow:0 2px 10px #0003;background:#fff}
+#stage>img{display:block;width:100%;aspect-ratio:5/3;-webkit-user-drag:none;user-select:none}
+#stage.crop>img{cursor:ns-resize;touch-action:none}
+#stage.crop.wide>img{cursor:ew-resize}
+.item{position:absolute;transform:translate(-50%,-50%);border:2px dashed transparent;min-height:0!important;padding:0!important;background:none!important;border-radius:3px;cursor:move!important;touch-action:none}
+.item:hover{border-color:#1746c988}
+.item[aria-pressed=true]{border:2px solid #1746c9!important}
+aside{background:var(--pane);border-left:1px solid var(--line);padding:16px;overflow:auto}
+.syms{display:grid;grid-template-columns:repeat(auto-fill,minmax(46px,1fr));gap:6px;margin-bottom:14px}
+.syms button{padding:0;display:grid;place-items:center}
+.syms svg{width:26px;height:26px;fill:currentColor}
+.gap{display:grid;gap:12px;margin-bottom:14px}
+.two{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+form{display:grid;gap:10px}
+form.box{background:var(--tint);border-radius:8px;padding:12px;margin-bottom:8px}
+.row{display:grid;grid-template-columns:minmax(0,1fr) auto;border-bottom:1px solid var(--line)}
+.row button{border:0;border-radius:0}
+.row .open{text-align:left;padding:7px 4px;line-height:1.3;overflow-wrap:anywhere}
+.row small{display:block;color:var(--soft);font-size:14px}
+.row .bar{align-items:center;flex-wrap:nowrap}
+.row .bar button{border:1px solid var(--line);border-radius:6px;padding:0 10px}
+.row{padding-block:3px}
+label.pick{display:flex;align-items:center;gap:10px;font-size:16px;color:var(--ink);min-height:44px}
+label.pick input{width:20px;height:20px;min-height:0;margin:0;accent-color:var(--act)}
+details{margin-top:18px}
+summary{min-height:44px;padding-top:10px;cursor:pointer;color:var(--act)}
+a{color:var(--act)}
+#toast{position:fixed;left:50%;bottom:20px;transform:translateX(-50%);background:#161616;color:#fff;border-radius:8px;padding:6px 6px 6px 16px;display:flex;align-items:center;gap:14px;z-index:9;box-shadow:0 6px 20px #0006;width:max-content;max-width:92vw}
+#toast button{background:#fff;color:#161616;border:0}
+@media(max-width:1180px){main{grid-template-columns:190px minmax(0,1fr);grid-template-rows:auto 1fr;height:auto;align-items:start}
+nav{grid-row:1/3;height:100dvh;position:sticky;top:0}
+#work{overflow:visible}
+#stage{max-width:none}
+aside{border:0;margin:0 20px 80px;border-radius:8px}}
+@media(max-width:700px){header{padding:8px 12px;gap:4px 12px}
+#state{margin:0;width:100%}
+#round{width:100%}
+main{display:block}
+nav{height:auto;position:relative;border-right:0;border-bottom:1px solid var(--line);flex-direction:row;align-items:center}
+#new{margin:8px 0 8px 12px;height:76px;width:62px;padding:0 4px;flex:none;line-height:1.2}
+#strip{display:flex;overflow-x:auto;padding:6px 10px;gap:2px}
+#strip li{flex:0 0 122px;display:block;padding:0;border-block:0;border-inline:3px solid transparent}
+#strip li>span{display:none}
+#strip li.over{border-left-color:var(--act)}
+#strip li.under{border-right-color:var(--act)}
+#menu{top:88px}
+#work{padding:10px 12px}
+.bar button{padding:0 10px;flex:1 0 auto}
+aside{margin:0 0 90px;border-radius:0}}
+</style>
+</head>
+<body>
+<header>
+<h1>TRMNL</h1>
+<label id="rate">Next slide every <select id="minutes"></select></label>
+<span class="soft" id="round"></span>
+<span class="soft" id="state" role="status">Loading</span>
+</header>
+<main>
+<nav aria-label="Slides">
+<button class="main" id="new" aria-expanded="false">+ New slide</button>
+<div id="menu" hidden></div>
+<ol id="strip"></ol>
+</nav>
+<section id="work" aria-label="Selected slide">
+<div class="bar" id="bar"></div>
+<div id="stage"><img alt="The slide as the device shows it" draggable="false"></div>
+<div class="bar" id="acts"></div>
+</section>
+<aside id="side" aria-label="Edit"></aside>
+</main>
+<input type="file" id="files" accept="image/jpeg,image/png" multiple hidden>
+<div id="toast" role="status" hidden></div>
+<script>
+"use strict";
+// Outlines of the DejaVu Sans symbols, for the buttons only: [path, left, bottom, right, top].
+// The server draws the slides. Its SYMBOLS list must hold the same characters.
+const SYMBOLS = {
+  "★": ["M133 912H732L918 1481L1105 912H1703L1219 559L1405 -9L918 343L432 -9L617 559Z", 133, -9, 1703, 1481],
+  "♥": ["M552 1492Q755 1492 871 1257Q913 1164 915 1115H918Q953 1277 1045 1384Q1153 1492 1288 1492Q1497 1492 1623 1268Q1655 1185 1655 1112Q1655 862 1447 635L918 0H912L350 689Q182 894 182 1112Q182 1323 381 1447Q465 1492 552 1492Z", 182, 0, 1655, 1492],
+  "☺": ["M642 1021Q642 1080 682 1120Q723 1161 782 1161Q840 1161 881 1120Q922 1080 922 1021Q922 962 881 921Q840 880 782 880Q723 880 682 922Q642 963 642 1021ZM1220 1021Q1220 1080 1261 1120Q1302 1161 1360 1161Q1418 1161 1460 1120Q1501 1080 1501 1021Q1501 963 1460 922Q1418 880 1360 880Q1301 880 1260 922Q1220 963 1220 1021ZM170 746Q170 1119 433 1382Q696 1646 1068 1646Q1441 1646 1703 1382Q1965 1119 1965 746Q1965 374 1703 112Q1441 -150 1068 -150Q696 -150 433 112Q170 374 170 746ZM305 746Q305 430 528 208Q752 -15 1068 -15Q1385 -15 1608 208Q1830 430 1830 746Q1830 1063 1608 1287Q1385 1511 1068 1511Q752 1511 528 1287Q305 1063 305 746ZM541 465 656 536Q684 493 724 454Q866 312 1068 312Q1270 312 1412 454Q1451 493 1480 537L1595 465Q1558 409 1508 358Q1326 177 1068 177Q810 177 628 358Q577 409 541 465Z", 170, -150, 1965, 1646],
+  "☀": ["M883 1493H960L966 1487V1137L960 1131H883L877 1137V1487ZM1444 1332 1502 1269V1266L1254 1012L1193 1075ZM422 1313 674 1059 613 995H610Q410 1194 365 1249V1253ZM925 1072Q1133 1072 1222 847L1235 751Q1235 562 1045 462Q974 439 928 439Q753 439 655 606Q620 669 620 761Q620 942 803 1045Q870 1072 925 1072ZM177 797H516L522 791V712L516 706H177L171 712V791ZM1312 797H1657L1664 791V712L1657 706H1312L1306 712V791ZM1235 511H1238Q1372 381 1486 260V257L1425 195L1177 448V452ZM590 494H593L652 434V431L406 177L344 240V244ZM883 362H960L966 356V6L960 0H883L877 6V356Z", 171, 0, 1664, 1493],
+  "☁": ["M1269 737H1291Q1508 737 1625 505L1646 419Q1685 454 1739 454Q1874 427 1874 318Q1874 269 1840 217Q1943 194 1943 122V96Q1925 -5 1845 -5H104V4Q161 4 295 178Q341 217 393 217H426L414 266Q414 374 574 423L613 427L655 423L650 435Q650 582 854 672L921 680Q969 680 1015 637Q1135 737 1269 737Z", 104, -5, 1943, 737],
+  "☂": ["M907 1493H965L971 1487V1362H973Q1413 1362 1693 876Q1736 790 1736 777V769H1734Q1712 784 1693 830Q1658 854 1601 854H1557Q1407 854 1295 753V702Q1295 687 1287 685L1254 751Q1103 812 967 812V127Q967 26 861 2L831 0Q740 0 703 96L701 124V150L707 156H750L755 150V138Q766 37 828 37H838Q893 37 913 94L919 136V812Q708 812 622 751Q605 694 591 694L584 700V712L591 763H587Q520 827 323 854H256Q157 854 123 793L103 775H100V777Q158 921 350 1139Q589 1362 901 1362V1487Z", 100, 0, 1736, 1493],
+  "❄": ["M738 747Q738 747 498 885Q498 885 304 773L244 877L378 954Q378 954 182 1068L242 1172L438 1058Q438 1058 438 1213H558V989Q558 989 798 850Q798 850 798 1128Q798 1128 604 1239L664 1343L798 1266Q798 1266 798 1493H918V1266Q918 1266 1052 1343L1112 1239L918 1128Q918 1128 918 851Q918 851 1158 989Q1158 989 1158 1213H1278V1058Q1278 1058 1474 1172L1534 1068L1338 954Q1338 954 1472 877L1412 773L1218 885Q1218 885 978 747Q978 747 1218 608Q1218 608 1412 720L1472 616L1338 539Q1338 539 1534 425L1474 321L1278 435Q1278 435 1278 280H1158V504Q1158 504 918 643Q918 643 918 365Q918 365 1112 254L1052 150L918 227Q918 227 918 0H798V227Q798 227 664 150L604 254L798 365Q798 365 798 643Q798 643 558 504Q558 504 558 280H438V435Q438 435 242 321L182 425L378 539Q378 539 244 616L304 720L498 608Q498 608 738 747Z", 182, 0, 1534, 1493],
+  "⚡": ["M1233 1496H1247L1268 1475V1468L642 926Q642 855 733 855Q1120 772 1120 758L1127 687L184 4L170 25V32Q817 631 817 644Q817 715 698 715Q333 789 317 806L310 877Z", 170, 4, 1268, 1496],
+  "☾": ["M943 0Q548 0 275 377Q170 550 170 748Q170 1140 566 1397Q745 1496 922 1496H971Q1017 1496 1097 1481V1474Q821 1395 695 1218Q541 1015 541 748Q541 348 875 123Q1011 44 1104 28V24Q1104 14 955 0ZM915 62V65Q458 262 458 755Q458 1156 794 1388L838 1412V1415H832Q746 1415 587 1332Q355 1182 272 937Q244 845 244 751V742Q244 424 590 164Q754 62 912 62Z", 170, 0, 1104, 1496],
+  "✿": ["M725 1009Q663 981 612 933Q560 879 534 818Q509 756 509 683Q509 613 534 552Q560 490 612 436Q663 388 725 360Q786 334 858 334Q930 334 991 360Q1053 388 1104 436Q1156 490 1182 552Q1207 613 1207 683Q1207 756 1182 818Q1156 879 1104 933Q1053 981 991 1009Q930 1035 858 1035Q786 1035 725 1009ZM1111 1028Q1173 1081 1210 1097Q1266 1120 1319 1120Q1373 1120 1428 1097Q1476 1077 1521 1034Q1562 995 1584 944Q1606 892 1606 830Q1606 772 1586 722Q1566 673 1521 627Q1484 589 1428 564Q1381 543 1336 543Q1290 543 1263 548Q1311 525 1344 491Q1389 445 1409 396Q1429 346 1429 287Q1429 226 1407 174Q1385 123 1344 84Q1299 41 1251 21Q1201 0 1140 0Q1080 0 1033 21Q977 46 940 84Q892 133 878 172Q863 211 858 248Q853 210 834 166Q816 123 775 84Q730 41 682 21Q632 0 572 0Q511 0 464 21Q408 46 371 84Q326 130 306 180Q286 229 286 287Q286 349 309 402Q332 456 371 491Q409 525 445 546Q422 542 378 542Q335 542 288 563Q230 590 195 626Q150 672 130 722Q110 771 110 829Q110 891 132 942Q154 994 195 1033Q240 1076 288 1096Q338 1117 397 1117Q459 1117 506 1096Q565 1071 606 1027Q598 1041 584 1074Q571 1107 571 1165Q571 1227 593 1278Q615 1330 656 1369Q701 1412 749 1432Q799 1453 858 1453Q920 1453 967 1432Q1023 1407 1060 1369Q1105 1323 1125 1274Q1145 1224 1145 1165Q1145 1104 1132 1072Q1118 1041 1111 1028Z", 110, 0, 1606, 1453],
+  "♪": ["M600 1493H687L695 1486V1447Q722 1393 895 1330Q1135 1260 1135 1122Q1135 976 1013 880H1009L979 912Q1040 961 1040 1045Q1040 1115 812 1186Q720 1228 695 1254V188Q695 35 471 -10H414Q172 -10 172 158Q172 289 384 312H407Q503 312 592 248V1486Z", 172, -10, 1135, 1493],
+  "☕": ["M291 692Q291 686 291 679Q291 624 306 552H1459Q1470 604 1473 692Q1473 714 1443 714H323Q295 710 291 692ZM358 403Q363 377 379 359H1391Q1404 381 1413 403ZM1486 602Q1477 493 1419 359Q1506 360 1554 437Q1583 492 1583 574Q1583 580 1583 585Q1582 602 1550 602ZM1493 688Q1491 660 1490 628H1544Q1603 628 1603 581Q1603 451 1534 374Q1490 334 1409 333Q1377 272 1327 200H1334Q1392 200 1430 258Q1449 271 1557 302Q1611 346 1640 459Q1664 535 1664 620Q1664 688 1544 688ZM824 1497H833Q833 1441 784 1373Q735 1305 734 1218Q734 1105 802 1052Q870 998 874 821H866Q847 967 738 1068Q705 1113 695 1193Q695 1198 695 1204Q695 1305 750 1365Q806 1425 824 1497ZM513 132Q697 119 886 119Q1060 119 1237 130Q1271 146 1363 297H401Q438 219 513 132ZM1275 132Q1529 156 1631 166Q1649 166 1655 156V146Q1655 130 1296 69L1170 33L1172 23Q1172 8 1156 0H629Q612 7 612 23V29L616 31V33Q205 118 155 136L152 149V153Q156 164 174 164Q259 155 473 135Q272 389 272 692Q272 740 326 740H1453Q1486 738 1486 714H1540Q1683 714 1683 615Q1683 460 1597 307Q1562 266 1450 244Q1397 172 1330 172H1323L1306 176ZM325 495Q331 469 341 451H1432Q1443 470 1447 495ZM1087 996Q1081 946 1062 918Q999 854 988 763H982Q985 873 1025 907Q1065 941 1065 1011Q1065 1067 1036 1109Q1008 1151 1008 1187H1013Q1023 1141 1055 1104Q1087 1067 1087 1004Q1087 1004 1087 996Z", 152, 0, 1683, 1497],
+  "✈": ["M148 727Q148 727 148 767Q148 767 184 772Q184 772 120 990Q120 990 220 990Q220 990 366 789Q512 802 798 812Q745 1088 574 1450Q574 1450 697 1450Q697 1450 812 1300Q812 1300 960 1300Q960 1300 960 1220Q960 1220 874 1220Q874 1220 974 1090Q974 1090 1128 1090Q1128 1090 1128 1010Q1128 1010 1035 1010Q1035 1010 1187 812Q1187 812 1451 812Q1521 812 1569 786Q1601 769 1601 747Q1601 725 1569 708Q1521 682 1451 682Q1451 682 1187 682Q1187 682 1035 484Q1035 484 1128 484Q1128 484 1128 404Q1128 404 974 404Q974 404 874 274Q874 274 960 274Q960 274 960 194Q960 194 812 194Q812 194 697 44Q697 44 574 44Q745 396 798 682Q512 693 366 705Q366 705 220 504Q220 504 120 504Q120 504 184 722Q184 722 148 727Z", 120, 44, 1601, 1450],
+  "☎": ["M1271 1493H1280Q1883 1476 2140 1321Q2411 1157 2411 987Q2375 834 2272 834Q2266 834 2259 835L1852 975Q1792 993 1792 1036Q1792 1055 1804 1080Q1872 1151 1872 1183Q1872 1206 1838 1209H714Q680 1206 680 1183Q680 1151 748 1080Q760 1056 760 1036Q760 993 699 975L292 835Q285 834 279 834Q177 834 140 987Q140 1157 412 1321Q668 1474 1271 1493ZM1512 1080V1155H1656V1003Q1656 928 1897 871Q2128 776 2128 490V0H423V490Q423 776 655 871Q895 928 895 1003V1155H1040V1080ZM869 533Q869 366 987 249Q1105 132 1270 132Q1438 132 1555 249Q1672 366 1672 533Q1672 699 1556 817Q1439 935 1270 935Q1103 935 986 817Q869 699 869 533ZM1495 534Q1495 441 1430 375Q1364 309 1270 309Q1177 309 1112 375Q1046 441 1046 534Q1046 629 1112 694Q1177 760 1270 760Q1364 760 1430 694Q1495 629 1495 534ZM1336 851Q1336 829 1320 812Q1304 795 1280 795Q1257 795 1240 812Q1224 829 1224 851Q1224 875 1240 892Q1257 909 1280 909Q1304 909 1320 892Q1336 875 1336 851ZM1336 222Q1336 198 1320 182Q1304 165 1280 165Q1257 165 1240 182Q1224 198 1224 222Q1224 245 1240 262Q1257 279 1280 279Q1304 279 1320 262Q1336 245 1336 222ZM1128 747Q1109 732 1086 736Q1063 739 1049 758Q1035 778 1039 800Q1043 823 1062 838Q1077 848 1094 848Q1099 848 1113 846Q1127 844 1140 825Q1153 806 1150 783Q1147 760 1128 747ZM1510 316Q1525 297 1522 274Q1518 251 1498 236Q1483 226 1466 226Q1461 226 1448 228Q1434 230 1419 250Q1406 269 1410 292Q1413 314 1432 328Q1451 341 1474 338Q1497 335 1510 316ZM997 688Q1021 680 1031 660Q1041 639 1034 617Q1027 595 1006 584Q985 574 963 580Q941 587 932 604Q923 621 923 634Q923 643 926 652Q934 674 954 684Q975 695 997 688ZM1636 439Q1636 431 1633 422Q1625 400 1604 390Q1584 379 1562 387Q1540 394 1530 414Q1519 435 1526 458Q1534 480 1554 490Q1575 500 1597 493Q1619 486 1628 469Q1636 452 1636 439ZM1034 458Q1041 434 1031 414Q1021 393 999 385Q975 379 954 390Q934 400 926 422Q923 431 923 439Q923 452 932 469Q941 486 963 493Q985 500 1006 490Q1027 480 1034 458ZM1562 688Q1584 695 1604 684Q1625 674 1633 652Q1636 643 1636 635Q1636 622 1628 606Q1619 589 1597 581Q1575 574 1554 584Q1532 595 1526 617Q1519 639 1530 660Q1540 680 1562 688ZM1049 316Q1063 334 1086 338Q1109 341 1128 328Q1147 314 1151 290Q1155 267 1140 250Q1127 230 1113 228Q1099 226 1094 226Q1077 226 1062 236Q1043 251 1040 265Q1038 279 1038 284Q1038 301 1049 316ZM1419 825Q1434 844 1448 846Q1461 848 1466 848Q1483 848 1498 838Q1518 823 1520 810Q1522 796 1522 792Q1522 774 1510 758Q1497 739 1484 737Q1470 735 1465 735Q1447 735 1432 747Q1413 760 1411 774Q1409 788 1409 793Q1409 810 1419 825Z", 140, 0, 2411, 1493],
+  "✉": ["M1014 872Q1014 872 1454 1172H262L702 872Q709 881 717 889Q746 917 782 933Q817 948 858 948Q899 948 934 933Q977 914 999 889Q1007 880 1014 872ZM1054 710Q1054 710 1484 420Q1484 420 1484 1073Q1484 1073 1054 782Q1057 765 1057 747Q1057 728 1054 710ZM704 621Q704 621 262 320H1454L1012 621Q1006 613 999 606Q970 578 934 562Q899 547 858 547Q817 547 782 562Q746 578 717 606Q710 613 704 621ZM661 783Q661 783 232 1073Q232 1073 232 420Q232 420 661 709Q658 728 658 747Q658 765 661 783ZM132 220V1273H1584V220Z", 132, 220, 1584, 1273],
+  "✏": ["M1429 788Q1424 795 1414 801Q1414 801 1204 927Q1204 894 1183 874Q1234 818 1234 746Q1234 674 1183 618Q1204 598 1204 565Q1204 565 1414 691Q1424 697 1429 704Q1436 713 1440 724Q1443 734 1443 746Q1443 758 1440 768Q1436 779 1429 788ZM322 638Q322 638 322 854Q322 854 228 966Q228 966 134 854Q134 854 134 638Q134 638 228 526Q228 526 322 638ZM53 886Q53 886 228 1086Q228 1086 1078 1086Q1078 1086 1678 746Q1678 746 1078 406Q1078 406 228 406Q228 406 53 606Q53 606 53 886ZM382 906H1074Q1099 931 1099 954Q1099 981 1064 1006H302ZM1094 826H412V666H1094Q1144 690 1144 746Q1144 802 1094 826ZM193 816Q200 830 209 838Q218 846 228 846Q238 846 247 838Q256 830 263 816Q271 801 274 784Q278 766 278 746Q278 726 274 708Q271 691 263 676Q256 662 247 654Q238 646 228 646Q218 646 209 654Q200 662 193 676Q185 691 182 708Q178 726 178 746Q178 766 182 784Q185 801 193 816ZM382 586 302 486H1064Q1099 511 1099 538Q1099 561 1074 586Z", 53, 406, 1678, 1086],
+  "✂": ["M353 396Q370 410 378 426Q386 441 386 460Q386 478 378 494Q370 509 353 523Q337 536 318 543Q299 550 276 550Q253 550 234 543Q215 536 199 523Q182 509 174 494Q166 478 166 460Q166 441 174 426Q182 410 199 396Q215 383 234 376Q253 369 276 369Q299 369 318 376Q337 383 353 396ZM984 747Q984 747 1605 495Q1561 432 1452 432Q1371 432 1152 519Q1152 519 785 665Q785 665 679 621Q529 559 489 552Q449 545 449 531Q449 523 458 504Q466 485 466 460Q466 425 452 395Q438 365 410 339Q388 318 348 302Q315 289 276 289Q237 289 204 302Q170 316 142 339Q116 360 101 392Q86 425 86 460Q86 494 100 524Q114 554 142 580Q164 601 204 617Q237 630 246 630Q246 630 343 630Q429 630 531 664Q558 673 577 686Q596 699 608 719Q620 739 620 747Q620 755 608 775Q596 795 577 808Q558 821 531 830Q433 864 343 864Q343 864 290 864Q237 864 204 877Q164 893 142 914Q114 940 100 970Q86 1000 86 1034Q86 1069 101 1102Q116 1134 142 1155Q170 1178 204 1192Q237 1205 276 1205Q315 1205 348 1192Q388 1176 410 1155Q438 1129 452 1099Q466 1069 466 1034Q466 1009 458 990Q449 971 449 963Q449 949 489 942Q529 935 679 873Q679 873 785 829Q785 829 1152 975Q1371 1062 1452 1062Q1561 1062 1605 999Q1605 999 984 747ZM199 1098Q182 1084 174 1068Q166 1053 166 1034Q166 1016 174 1000Q182 985 199 971Q215 958 234 951Q253 944 276 944Q299 944 318 951Q337 958 353 971Q370 985 378 1000Q386 1016 386 1034Q386 1053 378 1068Q370 1084 353 1098Q337 1111 318 1118Q299 1125 276 1125Q253 1125 234 1118Q215 1111 199 1098Z", 86, 289, 1605, 1205],
+  "⌂": ["M146 0V672L650 1220L1154 672V0ZM312 170H988V639L650 1016L312 639Z", 146, 0, 1154, 1220],
+  "⚑": ["M420 1444H345L344 1497H614V1444H538V1418Q591 1426 642 1426Q836 1426 1007 1306Q1176 1214 1337 1214Q1415 1214 1490 1235V480Q1384 452 1282 452Q1111 452 952 529Q794 606 666 606Q586 606 516 576V6H420Z", 344, 6, 1490, 1497],
+  "♛": ["M333 1019Q238 1021 226 1116Q226 1144 240 1170Q255 1195 282 1209Q309 1223 338 1223Q366 1223 393 1209Q420 1195 434 1170Q448 1144 448 1116Q444 1052 387 1030L626 524L574 1226Q491 1226 473 1319Q473 1347 488 1372Q502 1397 528 1411Q555 1425 586 1425Q614 1425 640 1411Q667 1397 682 1372Q696 1347 696 1319Q694 1274 648 1240L837 492L880 1312Q813 1342 811 1390Q811 1418 826 1444Q841 1470 868 1483Q894 1496 921 1496Q950 1496 976 1483Q1003 1470 1018 1444Q1033 1418 1033 1390Q1030 1336 963 1312L1001 490L1186 1230Q1140 1277 1140 1319Q1140 1346 1154 1372Q1169 1397 1196 1411Q1223 1425 1250 1425Q1280 1425 1307 1411Q1334 1397 1348 1372Q1363 1346 1363 1319Q1352 1234 1266 1218L1174 524L1431 1039Q1388 1073 1388 1116Q1388 1144 1402 1170Q1417 1195 1444 1208Q1470 1222 1498 1222Q1528 1222 1554 1208Q1581 1195 1596 1170Q1610 1144 1610 1116Q1597 1022 1498 1022L1338 559V0H477V559ZM1281 356V434H554V356ZM1281 58V137H554V58Z", 226, 0, 1610, 1496],
+  "✓": ["M453 654Q492 654 512 590Q552 470 569 470Q582 470 596 490Q877 940 1116 1218Q1178 1290 1313 1290Q1345 1290 1356 1284Q1367 1278 1367 1269Q1367 1255 1334 1214Q948 750 618 234Q595 198 524 198Q452 198 439 204Q405 219 359 357Q307 510 307 549Q307 591 377 630Q420 654 453 654Z", 307, 198, 1367, 1290],
+  "✗": ["M1272 1500Q1282 1500 1298 1484Q1315 1468 1333 1442Q1362 1493 1379 1493Q1394 1493 1420 1466Q1436 1449 1436 1428Q1436 1401 1414 1378Q1206 1152 1010 881Q1091 683 1234 444Q1246 424 1246 412Q1246 389 1216 364Q1216 364 1184 342Q1188 330 1188 310Q1188 280 1166 264Q1140 246 1128 246Q1102 246 1082 272Q962 426 834 634Q662 410 440 36Q408 -18 332 -18Q296 -18 292 24Q241 52 241 113Q241 193 252 224Q257 238 284 280Q488 598 716 864Q594 1154 554 1311Q545 1346 545 1356Q545 1370 563 1396Q582 1422 598 1422Q613 1422 636 1393Q645 1410 658 1422Q676 1438 704 1438Q736 1438 746 1408Q800 1240 888 1088Q1030 1272 1234 1476Q1258 1500 1272 1500Z", 241, -18, 1436, 1500],
+  "⚠": ["M927 1492H934L1736 9V0H117L109 9H100Q895 1459 927 1492ZM918 1304 254 103V86H1591V95Q947 1276 918 1304ZM927 1082Q1004 1082 1004 1014Q952 401 927 401Q904 401 850 1023Q875 1082 927 1082ZM926 327Q945 327 964 317Q982 307 992 289Q1003 271 1003 250Q1003 230 993 212Q983 194 964 184Q945 174 926 174Q906 174 888 184Q870 194 860 212Q849 230 849 250Q849 271 860 289Q870 307 888 317Q906 327 926 327Z", 100, 0, 1736, 1492],
+  "⚙": ["M1005 1483 1031 1296Q1098 1283 1162 1253L1288 1385Q1364 1340 1428 1276L1344 1120Q1391 1070 1424 1010L1589 1041Q1626 957 1642 865L1494 796Q1498 761 1498 727Q1498 693 1494 658L1642 588Q1626 497 1589 413L1424 444Q1391 384 1344 333L1428 178Q1364 114 1288 68L1162 200Q1098 171 1031 157L1005 -29Q962 -35 918 -35Q874 -35 831 -29L805 157Q738 171 674 200L548 68Q472 114 408 178L492 333Q445 383 412 444L247 413Q210 497 194 588L342 658Q338 693 338 727Q338 761 342 796L194 865Q210 957 247 1041L412 1010Q445 1070 492 1121L408 1276Q472 1340 548 1385L674 1254Q738 1283 805 1296L831 1483Q874 1488 918 1488Q962 1488 1005 1483ZM1229 1038Q1100 1167 918 1167Q736 1167 607 1038Q478 908 478 726Q478 545 607 416Q736 287 918 287Q1100 287 1229 416Q1358 545 1358 726Q1358 908 1229 1038ZM1028 836Q1073 791 1073 727Q1073 663 1028 618Q982 572 918 572Q854 572 808 618Q763 663 763 727Q763 791 808 836Q854 882 918 882Q982 882 1028 836Z", 194, -35, 1642, 1488],
+  "→": ["M1616 687V597L1223 204L1103 324L1336 557H117V727H1336L1103 960L1223 1080Z", 117, 204, 1616, 1080],
+  "←": ["M100 597V687L493 1080L613 960L380 727H1599V557H380L613 324L493 204Z", 100, 204, 1599, 1080],
+  "↑": ["M813 1500H903L1295 1106L1175 986L943 1220V0H773V1220L539 986L419 1106Z", 419, 0, 1295, 1500],
+  "↓": ["M903 -7H813L419 387L539 507L773 273V1493H943V273L1175 507L1295 387Z", 419, -7, 1295, 1493]
+};
+const SIZES = { small: ["Small", 32], medium: ["Medium", 48], large: ["Large", 80], huge: ["Huge", 130] };
+const COLUMNS = { date: "Date", days: "Days left", subject: "Subject", note: "Note", kid: "Kid" };
+const GAPS = ["None", "Small", "Medium", "Large"], ROWS = ["Tight", "Normal", "Wide", "Extra wide"];
+const VIEWS = { full: "Today and next days", hours: "Hour by hour", simple: "Big and simple" };
+const FACTS = { feels: "Feels like", rain: "Chance of rain", wind: "Wind", sun: "Sunrise and sunset" };
+const TESTS_LOOK = { style: "list", gap: "Medium", rows: "Normal", side: false, cols: ["date", "days", "subject", "note"] };
+const WEATHER_LOOK = { view: "full", show: Object.keys(FACTS) };
+const RATES = { 15: "15 minutes", 30: "30 minutes", 60: "1 hour", 120: "2 hours", 240: "4 hours", 720: "12 hours", 1440: "1 day" };
+const WIDTH = 800, HEIGHT = 480;
+
+const $ = id => document.getElementById(id);
+// every text from the server passes through here before it becomes HTML
+const esc = text => String(text).replace(/[&<>"']/g, char => `&#${char.charCodeAt()};`);
+const copy = value => JSON.parse(JSON.stringify(value));
+const two = number => String(number).padStart(2, "0");
+const iso = day => `${day.getFullYear()}-${two(day.getMonth() + 1)}-${two(day.getDate())}`;
+const inDays = count => { const day = new Date(); day.setHours(12, 0, 0, 0); day.setDate(day.getDate() + count); return iso(day); };
+const noon = text => new Date(text + "T12:00");
+const showDay = text => `${["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][noon(text).getDay()]} ${two(noon(text).getDate())}.${two(noon(text).getMonth() + 1)}.`;
+const daysLeft = text => { const days = Math.round((noon(text) - noon(inDays(0))) / 864e5); return ["today", "tomorrow"][days] || `in ${days} days`; };
+
+let doc;            // what the server stores: version, minutes, kids, tests, slides
+let info;           // what only the server changes: next, city, place, seen, battery, low
+let photos = {};    // number -> [width, height]
+let selected = 0, item = null, panel = "", tab = "list", editing = null;
+let lastKid = 0, lastDate = inDays(7), undoList = [], drag = null, typing = null, uploadTarget = "new";
+const shots = {};   // slide number -> { key, png, boxes }: pictures from the server
+
+let lastId = 0;
+const newId = () => lastId = Math.max(lastId + 1, Date.now() * 1000 + Math.floor(Math.random() * 1000));
+const slide = () => doc.slides.find(entry => entry.id === selected) || doc.slides[0];
+const chosen = () => (slide().items || []).find(entry => entry.id === item);
+const upcoming = () => doc.tests.filter(test => test.date >= inDays(0)).sort((a, b) => a.date < b.date ? -1 : a.date > b.date ? 1 : a.id - b.id);
+const visible = entry => !entry.hidden && !(entry.type === "tests" && !upcoming().length);
+const lastVisible = entry => !entry.hidden && doc.slides.filter(other => !other.hidden).length < 2;
+const nameOf = entry => entry.type === "tests" ? "School tests" : entry.type === "weather" ? "Weather"
+  : entry.photo ? "Photo" : entry.items.find(part => part.kind === "text" && part.text.trim())?.text || (entry.items.length ? "Symbols" : "Blank");
+
+// ---- talking to the server
+
+async function send(path, body, options = {}) {
+  let answer;
+  try {
+    answer = await fetch(path, body === undefined ? {} : { method: "POST", body, ...options });
+  } catch {
+    throw Object.assign(new Error("The server does not answer."), { offline: true });
+  }
+  const data = await answer.json().catch(() => ({ error: "The server had an error." }));
+  if (!answer.ok) throw Object.assign(new Error(data.error), { status: answer.status });
+  return data;
+}
+
+function status(text, bad = false) {
+  $("state").textContent = text;
+  $("state").classList.toggle("bad", bad);
+}
+
+function accept(data) {
+  const { version, minutes, kids, tests, slides, photos: sizes, ...rest } = data;
+  photos = { ...photos, ...sizes };
+  info = rest;
+  return { version, minutes, kids, tests, slides };
+}
+
+function showDevice() {
+  const shown = doc.slides.filter(visible).length, minutes = shown * doc.minutes, hours = Math.floor(minutes / 60);
+  const round = [hours && `${hours} h`, minutes % 60 && `${minutes % 60} min`].filter(Boolean).join(" ");
+  const device = info.seen ? `Device last seen ${info.seen}, battery ${info.battery || "unknown"} V${info.low ? " (low)" : ""}` : "The device has not reported yet";
+  $("round").textContent = `${shown} ${shown === 1 ? "slide" : "slides"}, a full round takes ${round || "0 min"}. ${device}.`;
+}
+
+let saveTimer, saving = false, unsaved = false, refused = false;
+function changed() {
+  unsaved = true;
+  status("Saving");
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(save, 500);
+}
+
+async function save(options) {
+  clearTimeout(saveTimer);
+  if (saving || !unsaved) return;
+  let wait = 500;
+  saving = true;
+  unsaved = refused = false;
+  try {
+    const data = await send("/save", JSON.stringify(doc), options);
+    accept(data);
+    doc.version = data.version;  // only this: the person can have changed the rest meanwhile
+    if (!unsaved) status("All changes saved");
+    if (!drag && !held) strip();
+  } catch (error) {
+    if (error.status === 409) {
+      unsaved = false;
+      await reload();
+      toast("Changed on another device. The page now shows that version. Your last change was not saved.");
+    } else {
+      status(`Not saved. ${error.message}`, true);
+      if (error.offline) { unsaved = true; wait = 5000; } else refused = true;
+    }
+  }
+  saving = false;
+  if (unsaved) saveTimer = setTimeout(save, wait);
+}
+
+async function reload() {
+  try {
+    doc = accept(await send("/state"));
+  } catch (error) {
+    status(`${error.message} Reload the page.`, true);
+    return;
+  }
+  undoList = [];
+  item = editing = null;
+  if (!doc.slides.some(entry => entry.id === selected)) selected = doc.slides[0].id;
+  status("All changes saved");
+  render();
+}
+
+// Ask the server for the picture of a slide, one at a time. The selected slide goes first,
+// and while you drag or type only the newest state is drawn.
+const keyOf = entry => JSON.stringify([entry.type, entry.photo, entry.crop, entry.items, entry.look,
+  entry.type === "tests" && [doc.kids, doc.tests, inDays(0)], entry.type === "weather" && [info.place, info.fetched]]);
+let drawing = false;
+async function drawPictures() {
+  if (drawing) return;
+  drawing = true;
+  for (;;) {
+    const entry = [slide(), ...doc.slides].find(other => shots[other.id]?.key !== keyOf(other));
+    if (!entry) break;
+    const key = keyOf(entry), old = shots[entry.id];
+    try {
+      const data = await send("/preview", JSON.stringify({ slide: entry, kids: doc.kids, tests: doc.tests }));
+      shots[entry.id] = { key, png: "data:image/png;base64," + data.png, boxes: data.boxes };
+    } catch (error) {
+      if (error.offline) { status(error.message, true); setTimeout(drawPictures, 5000); break; }
+      shots[entry.id] = { ...old, key };  // refused: keep the last good picture, save() shows the reason
+    }
+    showPicture(entry.id);
+  }
+  drawing = false;
+}
+
+function showPicture(id) {
+  const shot = shots[id], thumb = document.querySelector(`#strip [data-id="${id}"] img`);
+  if (thumb && shot?.png) thumb.src = shot.png;
+  if (id === slide().id) stage();
+}
+
+// ---- changing the document
+
+function remember() {
+  undoList.push(JSON.stringify(doc));
+  if (undoList.length > 60) undoList.shift();
+}
+
+function change(edit) {
+  remember();
+  edit();
+  changed();
+  render();
+}
+
+function undo() {
+  if (!undoList.length) return;
+  doc = { ...JSON.parse(undoList.pop()), version: doc.version };
+  item = editing = typing = null;
+  if (!doc.slides.some(entry => entry.id === selected)) selected = doc.slides[0].id;
+  toast("");
+  changed();
+  render();
+}
+
+let toastTimer;
+function toast(text, canUndo = false) {
+  clearTimeout(toastTimer);
+  $("toast").hidden = !text;
+  $("toast").innerHTML = `<span>${esc(text)}</span>${canUndo ? '<button data-act="undo">Undo</button>' : "<span></span>"}`;
+  if (text) toastTimer = setTimeout(() => $("toast").hidden = true, 8000);
+}
+
+// position of a part: the server measured it, or a guess for a new one
+function boxOf(part) {
+  const box = shots[slide().id]?.boxes?.[part.id], size = SIZES[part.size][1];
+  const [width, height] = box ? box.slice(2) : part.kind === "symbol" ? [size * 1.25, size * 1.25]
+    : [Math.min(776, part.text.length * size * 0.6 + 16), size * 1.25 + 6];
+  const inside = (value, length, total) => Math.max(length / 2, Math.min(total - length / 2, value));
+  return { x: inside(part.x, width, WIDTH), y: inside(part.y, height, HEIGHT), width, height };
+}
+
+function addItem(part) {
+  const box = boxOf(part);
+  const taken = y => slide().items.some(other => {
+    const there = boxOf(other);
+    return Math.abs(there.y - y) < (there.height + box.height) / 2 && Math.abs(there.x - part.x) < (there.width + box.width) / 2;
+  });
+  part.y = [220, 110, 340, 60, 400].find(y => !taken(y)) ?? 220;
+  change(() => { slide().items.push(part); item = part.id; panel = ""; });
+}
+
+function pick(id) {
+  selected = id;
+  item = editing = typing = null;
+  panel = "";
+  render();
+  document.querySelector(`#strip [data-id="${id}"]`)?.scrollIntoView({ block: "nearest", inline: "nearest" });
+}
+
+function insert(slides) {
+  remember();
+  doc.slides.splice(doc.slides.indexOf(slide()) + 1, 0, ...slides);
+  changed();
+  pick(slides[0].id);
+}
+
+const move = (id, to) => change(() => {
+  const [entry] = doc.slides.splice(doc.slides.findIndex(other => other.id === id), 1);
+  doc.slides.splice(to, 0, entry);
+});
+const freeSlide = photo => ({ id: newId(), type: "free", hidden: false, photo, crop: 50, items: [] });
+
+// ---- drawing the page
+
+const button = (act, text, more = "") => `<button data-act="${act}" ${more}>${text}</button>`;
+const off = condition => condition ? "disabled" : "";
+const pressed = condition => `aria-pressed="${Boolean(condition)}"`;
+
+function strip() {
+  const scroll = [$("strip").scrollLeft, $("strip").scrollTop];
+  $("strip").innerHTML = doc.slides.map((entry, place) => {
+    const label = entry.hidden ? "Hidden" : visible(entry) ? nameOf(entry) : "Skipped, no tests";
+    return `<li data-id="${entry.id}" draggable="true" class="${visible(entry) ? "" : "off"}"><span>${place + 1}</span>
+      <button data-act="pick" aria-current="${entry.id === selected}" aria-label="Slide ${place + 1}, ${esc(nameOf(entry))}">
+      <img alt="" draggable="false" src="${shots[entry.id]?.png || "data:,"}"><small><span>${esc(label)}</span>${entry.id === info.next ? " <b>Next</b>" : ""}</small></button></li>`;
+  }).join("");
+  [$("strip").scrollLeft, $("strip").scrollTop] = scroll;
+  showDevice();
+}
+
+function bars() {
+  const entry = slide(), place = doc.slides.indexOf(entry), free = entry.type === "free";
+  $("bar").innerHTML = (entry.type === "tests" ? button("tab", "Edit tests", `data-value="list" ${pressed(tab === "list")}`)
+      + button("tab", "Layout and spacing", `data-value="look" ${pressed(tab === "look")}`) : "")
+    + (free ? button("text", "+ Text") + button("symbols", "+ Symbol", pressed(panel === "symbols"))
+      + button("photo", entry.photo ? "New photo" : "+ Photo") : "")
+    + button("undo", "Undo", off(!undoList.length));
+  $("acts").innerHTML = button("earlier", "Move earlier", off(!place))
+    + button("later", "Move later", off(place === doc.slides.length - 1))
+    + (free ? button("duplicate", "Duplicate") : "")
+    + button("hide", entry.hidden ? "Show" : "Hide", off(lastVisible(entry)))
+    + button("remove", "Delete", `class="bad" ${off(doc.slides.length < 2 || lastVisible(entry))}`);
+}
+
+function stage() {
+  const entry = slide(), shot = shots[entry.id], size = photos[entry.photo], image = $("stage").querySelector("img");
+  image.src = shot?.png || "data:,";
+  $("stage").className = size ? "crop" + (size[0] / size[1] > WIDTH / HEIGHT ? " wide" : "") : "";
+  const old = [...$("stage").querySelectorAll(".item")], parts = entry.items || [];
+  for (const part of parts) {
+    let element = old.find(other => Number(other.dataset.id) === part.id);
+    if (!element) {
+      element = document.createElement("button");
+      element.className = "item";
+      element.dataset.id = part.id;
+      $("stage").append(element);
+    }
+    const box = boxOf(part);
+    element.style.cssText = `left:${box.x / 8}%;top:${box.y / 4.8}%;width:${box.width / 8}%;height:${box.height / 4.8}%`;
+    element.setAttribute("aria-pressed", part.id === item);
+    element.setAttribute("aria-label", `${part.kind === "text" ? "Text" : "Symbol"} ${part.text}. Drag, or use the arrow keys.`);
+  }
+  for (const element of old) if (!parts.some(part => part.id === Number(element.dataset.id))) element.remove();
+}
+
+const choice = (name, options, current) => `<div class="bar">${options.map(([value, text]) =>
+  button("look", text, `data-name="${name}" data-value="${value}" ${pressed(value === String(current))}`)).join("")}</div>`;
+const group = (title, content) => `<div><span class="soft">${title}</span>${content}</div>`;
+const same = names => names.map(name => [name, name]);
+
+function symbolButton(symbol) {
+  const [path, left, bottom, right, top] = SYMBOLS[symbol], size = Math.max(right - left, top - bottom);
+  return `<button data-act="symbol" data-value="${symbol}" aria-label="Symbol ${symbol}"><svg aria-hidden="true"
+    viewBox="${(left + right - size) / 2} ${-(bottom + top + size) / 2} ${size} ${size}"><path transform="scale(1 -1)" d="${path}"/></svg></button>`;
+}
+
+function testForm(test) {
+  const id = test?.id || "", kid = test ? test.kid : lastKid;
+  const kids = doc.kids.map(entry => `<option value="${entry.id}" ${entry.id === kid ? "selected" : ""}>${esc(entry.name)}</option>`).join("");
+  // a past test keeps its date, a new one cannot be in the past
+  const earliest = test && test.date < inDays(0) ? test.date : inDays(0);
+  return `<form class="box" data-form="test" data-id="${id}"><div class="two"><label>Kid<select name="kid">${kids}</select></label>
+    <label>Date<input type="date" name="date" required min="${earliest}" max="2099-12-31" value="${test ? test.date : lastDate}"></label></div>
+    <label>Subject<input name="subject" id="subject${id}" maxlength="40" required autocomplete="off" value="${esc(test?.subject || "")}"></label>
+    <label>Note (optional)<input name="note" maxlength="80" autocomplete="off" value="${esc(test?.note || "")}"></label>
+    <div class="bar"><button class="main">${test ? "Save" : "Add test"}</button>${test ? '<button type="button" data-act="cancel">Cancel</button>' : ""}</div></form>`;
+}
+
+function testRow(test) {
+  if (editing === test.id) return testForm(test);
+  return `<div class="row"><button class="open" data-act="edit" data-id="${test.id}" aria-label="Edit ${esc(test.subject)}"><b>${esc(test.subject)}</b>
+    ${esc(test.note)}<small>${showDay(test.date)}${test.date >= inDays(0) ? ", " + daysLeft(test.date) : ""}</small></button>
+    <button class="bad" data-act="removeTest" data-id="${test.id}" aria-label="Delete ${esc(test.subject)}">Delete</button></div>`;
+}
+
+function testsPanel() {
+  const coming = upcoming(), past = doc.tests.filter(test => test.date < inDays(0));
+  return "<h2>School tests</h2>" + (doc.kids.length ? testForm(null)
+      + '<p class="soft">Kid and date stay filled in, so you can add several in a row. Tap a test below to change it.</p>' : "<p>Add a kid first.</p>")
+    + doc.kids.map(kid => `<h3>${esc(kid.name)}</h3>${coming.filter(test => test.kid === kid.id).map(testRow).join("") || '<p class="soft">No upcoming tests.</p>'}`).join("")
+    + (past.length ? `<details id="past"><summary>Past tests (${past.length})</summary>${past.map(testRow).join("")}</details>` : "")
+    + `<details id="kids" ${doc.kids.length ? "" : "open"}><summary>Manage kids</summary>${doc.kids.map(kid => `<div class="row"><span class="open">${esc(kid.name)}</span>
+      <button class="bad" data-act="removeKid" data-id="${kid.id}">Delete kid and tests</button></div>`).join("")}
+      <form data-form="kid"><label>New kid<input name="name" maxlength="30" required autocomplete="off"></label><button>Add kid</button></form></details>`;
+}
+
+function layoutPanel(look) {
+  const merged = look.cols.includes("kid"), names = [...look.cols, ...Object.keys(COLUMNS).filter(name => !look.cols.includes(name))];
+  const rows = names.map(name => {
+    const place = look.cols.indexOf(name), shift = (step, text) => button("shift", text,
+      `data-value="${name}" data-step="${step}" aria-label="Move ${COLUMNS[name]} ${text.toLowerCase()}" ${off(place < 0 || !look.cols[place + step])}`);
+    return `<div class="row"><label class="pick"><input type="checkbox" data-column="${name}" ${place < 0 ? "" : "checked"}
+      ${off(place >= 0 && look.cols.length < 2)}>${COLUMNS[name]}</label><span class="bar">${shift(-1, "Left")}${shift(1, "Right")}</span></div>`;
+  });
+  return `<h2>Layout and spacing</h2><div class="gap">${group("Style", choice("style", [["list", "List"], ["table", "Table with borders"]], look.style))}`
+    + (merged ? '<p class="soft">Kid is a column, so all tests are in one list sorted by date.</p>'
+      : group("Space between kids", choice("gap", same(GAPS), look.gap))
+      + group("Kids", choice("side", [["false", "One below the other"], ["true", "Side by side"]], look.side)
+        + (look.side && look.cols.length > 3 ? '<p class="soft">Side by side is narrow. Three columns or fewer fit best.</p>' : "")))
+    + `${group("Space between rows", choice("rows", same(ROWS), look.rows))}</div><h3>Columns</h3>${rows.join("")}`;
+}
+
+function weatherPanel(look) {
+  return `<h2>Weather</h2><div class="gap">${group("Style", choice("view", Object.entries(VIEWS), look.view))}${group("Show", Object.entries(FACTS).map(([name, text]) =>
+      `<label class="pick"><input type="checkbox" data-fact="${name}" ${look.show.includes(name) ? "checked" : ""}>${text}</label>`).join(""))}</div>
+    <form data-form="city"><label>City<input name="city" maxlength="80" required value="${esc(info.city)}"></label><button class="main">Change city</button></form>
+    <p class="soft">Forecast for ${esc(info.place)}.</p>
+    <p class="soft"><a href="https://open-meteo.com/">Weather data by Open-Meteo.com</a> (<a href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a>).
+    Location data based on <a href="https://www.geonames.org">GeoNames</a>.</p>`;
+}
+
+function freePanel(entry) {
+  const part = chosen();
+  let content = "";
+  if (panel === "symbols") content += `<h2>Choose a symbol</h2><div class="syms">${Object.keys(SYMBOLS).map(symbolButton).join("")}</div>`;
+  if (part) content += `<h2>${part.kind === "text" ? "Text" : "Symbol"}</h2><div class="gap">
+    ${part.kind === "text" ? `<label>Words<textarea id="words" rows="3" maxlength="1000">\n${esc(part.text)}</textarea></label>` : ""}
+    ${group("Size", `<div class="bar">${Object.entries(SIZES).map(([size, [text]]) => button("size", text, `data-value="${size}" ${pressed(size === part.size)}`)).join("")}</div>`)}
+    <div class="bar">${button("center", "Center")}${button("removeItem", `Delete ${part.kind}`, 'class="bad"')}</div></div><p class="soft">Drag it on the slide to move it.</p>`;
+  if (entry.photo) content += `<h2>Photo</h2><label>Crop position<input type="range" id="crop" min="0" max="100" value="${entry.crop}"></label>
+    <p class="soft">Or drag the photo on the slide. The slide changes while you move it.</p>${button("removePhoto", "Remove photo")}`;
+  return content || (entry.items.length ? "<h2>Edit this slide</h2><p>Tap the text or symbol on the slide to change it.</p>"
+    : "<h2>Blank slide</h2><p>Add text, a symbol or a photo with the buttons above the slide.</p>");
+}
+
+function side() {
+  const entry = slide(), open = [...$("side").querySelectorAll("details[open]")].map(element => element.id);
+  $("side").innerHTML = entry.type === "weather" ? weatherPanel(entry.look)
+    : entry.type === "free" ? freePanel(entry) : tab === "look" ? layoutPanel(entry.look) : testsPanel();
+  for (const id of open) if ($(id)) $(id).open = true;
+}
+
+function render() {
+  const rates = { ...RATES, [doc.minutes]: RATES[doc.minutes] || `${doc.minutes} minutes` };
+  $("minutes").innerHTML = Object.entries(rates).map(([value, text]) => `<option value="${value}">${text}</option>`).join("");
+  $("minutes").value = doc.minutes;
+  if (!doc.kids.some(kid => kid.id === lastKid)) lastKid = doc.kids[0]?.id || 0;
+  const focus = document.activeElement?.closest("[data-act]");
+  strip();
+  bars();
+  side();
+  stage();
+  drawPictures();
+  // the button that was pressed is new now: give the keyboard its place back
+  if (focus && !focus.isConnected) {
+    const names = ["act", "name", "value", "step", "id"].filter(name => name in focus.dataset);
+    document.querySelector(names.map(name => `[data-${name}="${CSS.escape(focus.dataset[name])}"]`).join(""))?.focus({ preventScroll: true });
+  }
+}
+
+function menu(show) {
+  $("menu").hidden = !show;
+  $("new").setAttribute("aria-expanded", show);
+  if (!show) return;
+  const entry = (act, title, text, type) => {
+    const there = type && doc.slides.some(other => other.type === type);
+    return button(act, `${title}<small>${there ? "Already in your slides" : text}</small>`, off(there));
+  };
+  $("menu").innerHTML = entry("newBlank", "Blank slide", "Add text, symbols or a photo")
+    + entry("newPhotos", "Photos", "Choose one or several. Each gets a slide.")
+    + entry("newWeather", "Weather", "Forecast for your city", "weather")
+    + entry("newTests", "School tests", "List of upcoming tests", "tests");
+}
+
+// ---- photos
+
+function choosePhotos(target) {
+  uploadTarget = target;
+  $("files").multiple = target === "new";
+  $("files").value = "";
+  $("files").click();
+}
+
+$("files").onchange = async event => {
+  const files = [...event.target.files], target = uploadTarget, on = slide(), added = [], problems = [];
+  for (const [number, file] of files.entries()) {
+    toast(files.length > 1 ? `Uploading photo ${number + 1} of ${files.length}` : "Uploading the photo");
+    clearTimeout(toastTimer);
+    try {
+      const data = await send("/upload", file);
+      photos[data.photo] = data.size;
+      added.push(data.photo);
+    } catch (error) {
+      problems.push(`${file.name}: ${error.offline ? "Upload failed. It may be larger than 20 MB." : error.message}`);
+    }
+  }
+  if (added.length && target === "here" && doc.slides.includes(on)) change(() => { on.photo = added[0]; on.crop = 50; });
+  else if (added.length) insert(added.map(freeSlide));
+  toast(problems.length ? `Not added. ${problems.join(" ")}` : added.length > 1 ? `${added.length} photo slides added.` : "Photo added.", !problems.length);
+};
+
+// ---- what the buttons do
+
+const setLook = values => change(() => Object.assign(slide().look, values));
+const actions = {
+  undo,
+  pick: element => pick(Number(element.closest("li").dataset.id)),
+  text: () => { addItem({ id: newId(), kind: "text", text: "New text", size: "medium", x: 400, y: 220 }); $("words").focus(); $("words").select(); },
+  symbols: () => { panel = panel ? "" : "symbols"; item = null; render(); if (panel) reveal(); },
+  symbol: element => addItem({ id: newId(), kind: "symbol", text: element.dataset.value, size: "large", x: 400, y: 220 }),
+  photo: () => choosePhotos("here"),
+  removePhoto: () => change(() => slide().photo = null),
+  earlier: () => move(slide().id, doc.slides.indexOf(slide()) - 1),
+  later: () => move(slide().id, doc.slides.indexOf(slide()) + 1),
+  duplicate: () => insert([{ ...copy(slide()), id: newId() }]),
+  hide: () => change(() => slide().hidden = !slide().hidden),
+  remove: () => {
+    const place = doc.slides.indexOf(slide()), kind = slide().type;
+    remember();
+    doc.slides.splice(place, 1);
+    changed();
+    pick(doc.slides[Math.min(place, doc.slides.length - 1)].id);
+    toast(kind === "tests" ? "Slide deleted. Your tests are kept." : "Slide deleted.", true);
+  },
+  size: element => change(() => chosen().size = element.dataset.value),
+  center: () => change(() => chosen().x = 400),
+  removeItem: () => { change(() => { slide().items = slide().items.filter(part => part.id !== item); item = null; }); toast("Deleted.", true); },
+  tab: element => { tab = element.dataset.value; editing = null; bars(); side(); reveal(); },
+  look: element => setLook({ [element.dataset.name]: element.dataset.name === "side" ? element.dataset.value === "true" : element.dataset.value }),
+  shift: element => {
+    const cols = [...slide().look.cols], place = cols.indexOf(element.dataset.value), other = place + Number(element.dataset.step);
+    [cols[place], cols[other]] = [cols[other], cols[place]];
+    setLook({ cols });
+  },
+  edit: element => { editing = Number(element.dataset.id); side(); $("subject" + editing).focus(); },
+  cancel: () => { editing = null; side(); },
+  removeTest: element => { change(() => doc.tests = doc.tests.filter(test => test.id !== Number(element.dataset.id))); toast("Test deleted.", true); },
+  removeKid: element => {
+    const id = Number(element.dataset.id);
+    change(() => { doc.kids = doc.kids.filter(kid => kid.id !== id); doc.tests = doc.tests.filter(test => test.kid !== id); });
+    toast("Kid and tests deleted.", true);
+  },
+  newBlank: () => insert([freeSlide(null)]),
+  newPhotos: () => choosePhotos("new"),
+  newWeather: () => insert([{ id: newId(), type: "weather", hidden: false, look: copy(WEATHER_LOOK) }]),
+  newTests: () => insert([{ id: newId(), type: "tests", hidden: false, look: copy(TESTS_LOOK) }]),
+};
+// on a phone the panel is below the slide
+const reveal = () => { if (innerWidth <= 1180) $("side").scrollIntoView({ block: "end" }); };
+
+const forms = {
+  test: (values, form) => {
+    const id = Number(form.dataset.id), test = { kid: Number(values.kid), date: values.date, subject: values.subject.trim(), note: values.note.trim() };
+    if (!test.subject) return;
+    editing = null;
+    change(() => {
+      if (id) Object.assign(doc.tests.find(other => other.id === id), test);
+      else { doc.tests.push({ id: newId(), ...test }); lastKid = test.kid; lastDate = test.date; }
+    });
+    toast(id ? "Test changed." : `${test.subject} added.`, true);
+    if (!id) $("subject").focus();
+  },
+  kid: values => { if (values.name.trim()) change(() => doc.kids.push({ id: newId(), name: values.name.trim() })); },
+  city: async values => {
+    toast("Looking up the city");
+    try {
+      Object.assign(info, await send("/city", JSON.stringify({ city: values.city })));
+      for (const entry of doc.slides) if (entry.type === "weather") delete shots[entry.id];
+      render();
+      toast(`The forecast is now for ${info.place}.`);
+    } catch (error) {
+      toast(`Not changed. ${error.message}`);
+    }
+  },
+};
+
+document.addEventListener("click", event => {
+  const element = event.target.closest("[data-act]");
+  if (!event.target.closest("#new")) menu(false);
+  if (element && !element.disabled && doc) actions[element.dataset.act](element);
+});
+document.addEventListener("submit", event => {
+  event.preventDefault();
+  forms[event.target.dataset.form](Object.fromEntries(new FormData(event.target)), event.target);
+});
+document.addEventListener("keydown", event => {
+  if (event.key === "Escape") menu(false);
+  if ((event.ctrlKey || event.metaKey) && event.key === "z" && !/INPUT|TEXTAREA/.test(event.target.tagName)) { event.preventDefault(); undo(); }
+});
+$("new").onclick = () => { if (doc) menu($("menu").hidden); };
+$("minutes").onchange = event => change(() => doc.minutes = Number(event.target.value));
+
+// typing and the crop slider: one Undo step each, and the panel stays as it is
+$("side").addEventListener("input", event => {
+  const field = event.target.id;
+  if (field !== "words" && field !== "crop") return;
+  if (typing !== field + item) { remember(); typing = field + item; bars(); }
+  if (field === "words") chosen().text = event.target.value;
+  else slide().crop = Number(event.target.value);
+  changed();
+  drawPictures();
+});
+$("side").addEventListener("change", event => {
+  typing = null;
+  const { column, fact } = event.target.dataset, look = slide().look;
+  if (column) setLook({ cols: !event.target.checked ? look.cols.filter(name => name !== column) : column === "kid" ? [column, ...look.cols] : [...look.cols, column] });
+  if (fact) setLook({ show: Object.keys(FACTS).filter(name => name === fact ? event.target.checked : look.show.includes(name)) });
+});
+
+// ---- dragging on the slide: a text or symbol, or else the photo
+
+$("stage").addEventListener("pointerdown", event => {
+  if (!doc) return;
+  const element = event.target.closest(".item"), scale = WIDTH / $("stage").clientWidth;
+  if (element) {
+    const part = slide().items.find(other => other.id === Number(element.dataset.id)), box = boxOf(part);
+    if (item !== part.id) { item = part.id; panel = ""; bars(); side(); stage(); }
+    element.focus({ preventScroll: true });
+    drag = { part, x: event.clientX, y: event.clientY, startX: box.x, startY: box.y, scale };
+  } else {
+    if (item) { item = null; side(); stage(); }
+    const size = photos[slide().photo];
+    if (!size) return;
+    const wide = size[0] / size[1] > WIDTH / HEIGHT, zoom = Math.max(WIDTH / size[0], HEIGHT / size[1]);
+    drag = { wide, x: event.clientX, y: event.clientY, crop: slide().crop, scale, spare: wide ? size[0] * zoom - WIDTH : size[1] * zoom - HEIGHT };
+  }
+  event.target.setPointerCapture(event.pointerId);
+  event.preventDefault();
+});
+$("stage").addEventListener("pointermove", event => {
+  if (!drag) return;
+  const right = (event.clientX - drag.x) * drag.scale, down = (event.clientY - drag.y) * drag.scale;
+  if (!drag.moved) {
+    if (Math.abs(right) + Math.abs(down) < 4) return;
+    remember();
+    drag.moved = true;
+  }
+  if (drag.part) {
+    Object.assign(drag.part, { x: drag.startX + right, y: drag.startY + down });
+    const box = boxOf(drag.part);
+    drag.part.x = Math.abs(box.x - 400) < 10 ? 400 : Math.round(box.x);
+    drag.part.y = Math.round(box.y);
+  } else if (drag.spare > 1) {
+    slide().crop = Math.round(Math.max(0, Math.min(100, drag.crop - (drag.wide ? right : down) / drag.spare * 100)));
+    if ($("crop")) $("crop").value = slide().crop;
+  }
+  stage();
+  drawPictures();
+});
+for (const name of ["pointerup", "pointercancel"]) $("stage").addEventListener(name, () => {
+  const moved = drag?.moved;
+  drag = null;
+  if (moved) { changed(); bars(); }
+});
+$("stage").addEventListener("keydown", event => {
+  const element = event.target.closest(".item"), step = { ArrowLeft: [-10, 0], ArrowRight: [10, 0], ArrowUp: [0, -10], ArrowDown: [0, 10] }[event.key];
+  if (!element) return;
+  item = Number(element.dataset.id);
+  if (event.key === "Delete" || event.key === "Backspace") { event.preventDefault(); actions.removeItem(); }
+  if (!step) return;
+  event.preventDefault();
+  const part = chosen(), box = boxOf(part);
+  change(() => {
+    Object.assign(part, { x: box.x + step[0], y: box.y + step[1] });
+    const inside = boxOf(part);
+    Object.assign(part, { x: Math.round(inside.x), y: Math.round(inside.y) });
+  });
+});
+
+// ---- dragging slides in the list
+
+let held = null;
+const clearMarks = () => $("strip").querySelectorAll("li").forEach(entry => entry.classList.remove("over", "under"));
+const secondHalf = (event, entry) => {
+  const box = entry.getBoundingClientRect();
+  return innerWidth <= 700 ? event.clientX > box.x + box.width / 2 : event.clientY > box.y + box.height / 2;
+};
+$("strip").addEventListener("dragstart", event => {
+  held = Number(event.target.closest("li").dataset.id);
+  event.dataTransfer.effectAllowed = "move";
+  event.dataTransfer.setData("text/plain", "");
+});
+$("strip").addEventListener("dragover", event => {
+  const entry = event.target.closest("li");
+  if (!held || !entry) return;
+  event.preventDefault();
+  clearMarks();
+  entry.classList.add(secondHalf(event, entry) ? "under" : "over");
+});
+$("strip").addEventListener("drop", event => {
+  const entry = event.target.closest("li");
+  if (!held || !entry) return;
+  event.preventDefault();
+  const from = doc.slides.findIndex(other => other.id === held);
+  let to = doc.slides.findIndex(other => other.id === Number(entry.dataset.id)) + (secondHalf(event, entry) ? 1 : 0);
+  if (to > from) to--;
+  if (from >= 0 && from !== to) { selected = held; item = editing = null; move(held, to); }
+});
+$("strip").addEventListener("dragend", () => { held = null; clearMarks(); });
+
+// ---- leaving and coming back
+
+// show what another device, the display or a new forecast changed, but never while something is being edited
+async function refresh() {
+  const busy = () => !doc || unsaved || saving || refused || drag || held || editing || typing || document.hidden
+    || /INPUT|TEXTAREA|SELECT/.test(document.activeElement?.tagName);
+  if (busy()) return;
+  try {
+    const data = await send("/state");
+    if (busy()) return;
+    if (data.version !== doc.version) { reload(); return; }
+    accept(data);
+    strip();
+    drawPictures();
+  } catch { /* the next save shows the problem */ }
+}
+setInterval(refresh, 20000);
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden && unsaved) save({ keepalive: true });
+  refresh();
+});
+addEventListener("beforeunload", event => { if (unsaved || saving || refused) event.preventDefault(); });
+
+reload();
+</script>
+</body>
+</html>
