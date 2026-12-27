@@ -670,8 +670,11 @@ class ServerTest(unittest.TestCase):
             start = time.time()
             server.get_ready(self.departures_slide())
         self.assertLess(time.time() - start, 2)
+        self.web.side_effect = fake_fetch
+        server.refresh_board("de:00000:2")  # another stop does not wait for the slow one
+        self.assertGreater(server.stored_board("de:00000:2")[0], 0)
         done.set()
-        with server.board_lock:
+        with server.board_locks[STOP["id"]]:
             pass  # the late answer is stored before the database goes away
 
     def test_only_running_u_bahns_are_kept(self):

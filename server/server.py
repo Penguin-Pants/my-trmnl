@@ -63,7 +63,7 @@ WEATHER_CODES = {  # WMO codes, from the Open-Meteo documentation
     80: "Light showers", 81: "Showers", 82: "Heavy showers", 85: "Snow showers", 86: "Snow showers",
     95: "Thunderstorm", 96: "Thunderstorm, hail", 97: "Heavy thunderstorm", 99: "Thunderstorm, hail"}
 weather_wanted = threading.Event()  # set after a save, so a new weather slide does not wait
-board_lock = threading.Lock()
+board_locks = {}  # stop -> lock, so one slow stop does not hold up the others
 board_tried = {}  # stop -> time of the last failure
 weather_lock = threading.Lock()  # so an old city's forecast cannot overwrite a new one
 SIZES = {"small": 32, "medium": 48, "large": 80, "huge": 130}
@@ -577,7 +577,7 @@ def stored_board(stop):
 
 def refresh_board(stop, age=VVS_FRESH):
     """Ask VVS for the departures if the stored ones are older than "age". On failure the old ones stay."""
-    with board_lock:
+    with board_locks.setdefault(stop, threading.Lock()):
         if time.time() - stored_board(stop)[0] < age or time.time() - board_tried.get(stop, 0) < VVS_PAUSE:
             return
         query = urlencode({

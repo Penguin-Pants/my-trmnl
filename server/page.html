@@ -303,9 +303,8 @@ async function drawPictures() {
     try {
       const data = await send("/preview", JSON.stringify({ slide: entry, kids: doc.kids, tests: doc.tests }));
       shots[entry.id] = { key, png: "data:image/png;base64," + data.png, boxes: data.boxes, stop: entry.look?.stop?.id, directions: data.directions };
-      // a new stop: its directions are known now. Never while a field is in use.
-      if (entry.type === "departures" && entry.id === slide().id && JSON.stringify([old?.stop, old?.directions]) !== JSON.stringify([shots[entry.id].stop, data.directions])
-        && !$("side").contains(document.activeElement)) side();
+      // the directions can be new. Never replace the field that is in use: the next picture tries again.
+      if (entry.id === slide().id && $("directions") && !$("directions").contains(document.activeElement)) $("directions").innerHTML = directionList(slide());
     } catch (error) {
       if (error.offline) { status(error.message, true); setTimeout(drawPictures, 5000); break; }
       shots[entry.id] = { ...old, key };  // refused: keep the last good picture, save() shows the reason
@@ -528,16 +527,22 @@ function setLine(data, values) {
   else lines.push({ line: data.line, to: data.to, text: "", show: true, ...values });
 }
 
-function departuresPanel(entry) {
-  const look = entry.look, names = directionsOf(entry);
-  return `<h2>U-Bahn departures</h2><div class="gap">${group("Style", choice("view", Object.entries(BOARDS), look.view))}</div>
-    <form data-form="stop"><label>${look.stop ? "Change the stop" : "Find your stop"}<input name="name" maxlength="80" required autocomplete="off"></label><button class="main">Search</button></form>
-    ${found.map((stop, place) => `<div class="row"><button class="open" data-act="stop" data-value="${place}">${esc(stop.name)}</button></div>`).join("")}`
-    + (look.stop ? `<h3>${esc(look.stop.name)}</h3>` + (names.length ? `<p class="soft">Untick a direction to leave it out. Type your own text to replace the VVS text.</p>${names.map(name => {
+function directionList(entry) {
+  const names = directionsOf(entry);
+  if (!entry.look.stop) return "";
+  return `<h3>${esc(entry.look.stop.name)}</h3>` + (names.length ? `<p class="soft">Untick a direction to leave it out. Type your own text to replace the VVS text.</p>${names.map(name => {
       const data = `data-line="${esc(name.line)}" data-to="${esc(name.to)}"`;
       return `<div class="gap"><label class="pick"><input type="checkbox" data-direction ${data} ${name.show ? "checked" : ""}>${esc(name.line)} ${esc(name.to)}</label>
       <input data-own ${data} maxlength="60" autocomplete="off" aria-label="Your text for ${esc(name.line)} ${esc(name.to)}" placeholder="${esc(name.to)}" value="${esc(name.text)}"></div>`; }).join("")}`
-      : '<p class="soft">No U-Bahn directions yet. VVS may not have answered, or the stop has no U-Bahn now.</p>') : "")
+    : '<p class="soft">No U-Bahn directions yet. VVS may not have answered, or the stop has no U-Bahn now.</p>');
+}
+
+function departuresPanel(entry) {
+  const look = entry.look;
+  return `<h2>U-Bahn departures</h2><div class="gap">${group("Style", choice("view", Object.entries(BOARDS), look.view))}</div>
+    <form data-form="stop"><label>${look.stop ? "Change the stop" : "Find your stop"}<input name="name" maxlength="80" required autocomplete="off"></label><button class="main">Search</button></form>
+    ${found.map((stop, place) => `<div class="row"><button class="open" data-act="stop" data-value="${place}">${esc(stop.name)}</button></div>`).join("")}`
+    + `<div id="directions">${directionList(entry)}</div>`
     + '<p class="soft">Departure times from <a href="https://www.vvs.de/">VVS</a>. Without a guarantee.</p>';
 }
 
