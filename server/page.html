@@ -197,11 +197,12 @@ const VIEWS = { full: "Today and next days", hours: "Hour by hour", simple: "Big
 const FACTS = { feels: "Feels like", rain: "Chance of rain", wind: "Wind", sun: "Sunrise and sunset" };
 const TESTS_LOOK = { style: "list", gap: "Medium", rows: "Normal", side: false, cols: ["date", "days", "subject", "note"],
   title: "", moves: { landscape: {}, portrait: {} } };
-const WEATHER_LOOK = { view: "full", show: Object.keys(FACTS) };
+const WEATHER_LOOK = { view: "full", show: Object.keys(FACTS), lang: "en" };
 const BOARDS = { rows: "One row per direction", list: "One list by time", badges: "Badges with minutes" };
 const SPLITS = { "": "All together", below: "One below the other", beside: "Side by side" };
 const SIDES = ["Towards Hauptbahnhof", "Away from Hauptbahnhof"];
-const DEPARTURES_LOOK = { view: "rows", stop: null, lines: [], clock: false, split: "", sides: SIDES };
+const GERMAN_SIDES = ["Richtung Hauptbahnhof", "Weg vom Hauptbahnhof"];
+const DEPARTURES_LOOK = { view: "rows", stop: null, lines: [], clock: false, split: "", lang: "en", sides: SIDES };
 
 // Small blocks. The server checks and draws them: its BLOCKS and BLOCK_ROOM must match.
 const LISTED = { text: "medium", head: true };
@@ -213,7 +214,7 @@ const BLOCKS = {
   tests: { name: "School tests", help: "The next tests", styles: { list: "List" },
     sizes: [[320, 112], [368, 176], [560, 240]], look: { style: "list", kid: 0, ...LISTED } },
   date: { name: "Date", help: "Weekday, date and week", styles: { line: "One line", sheet: "Calendar sheet" },
-    sizes: [[320, 48], [480, 48], [768, 80]], look: { style: "line", week: true, lang: "en" } },
+    sizes: [[320, 48], [480, 48], [768, 80]], look: { style: "line", week: true } },
   countdown: { name: "Countdown", help: "Days until an event", styles: { big: "Big number", line: "One line" },
     sizes: [[192, 112], [288, 144], [384, 208]], look: { style: "big", event: "", day: "" } },
   waste: { name: "Waste collection", help: "Which bin goes out next", styles: { next: "Next collection", list: "List" },
@@ -601,6 +602,7 @@ function hint() {
 const choice = (name, options, current) => `<div class="bar">${options.map(([value, text]) =>
   button("look", text, `data-name="${name}" data-value="${value}" ${pressed(value === String(current))}`)).join("")}</div>`;
 const group = (title, content) => `<div><span class="soft">${title}</span>${content}</div>`;
+const languageChoice = look => group("Language", choice("lang", [["en", "English"], ["de", "German"]], look.lang || "en"));
 const same = names => names.map(name => [name, name]);
 
 function symbolButton(symbol) {
@@ -661,7 +663,7 @@ function layoutPanel(look) {
       ${off(place >= 0 && look.cols.length < 2)}>${COLUMNS[name]}</label><span class="bar">${shift(-1, "Left")}${shift(1, "Right")}</span></div>`;
   });
   return `<h2>Layout and spacing</h2><div class="gap"><label>Title (optional)<input id="title" maxlength="60" autocomplete="off"
-    placeholder="Upcoming Klassenarbeiten" value="${esc(look.title)}"></label></div>${placePanel(look, merged)}<div class="gap">${group("Style", choice("style", [["list", "List"], ["table", "Table with borders"]], look.style))}`
+    placeholder="Upcoming Klassenarbeiten" value="${esc(look.title)}"></label>${languageChoice(look)}</div>${placePanel(look, merged)}<div class="gap">${group("Style", choice("style", [["list", "List"], ["table", "Table with borders"]], look.style))}`
     + (merged ? '<p class="soft">Kid is a column, so all tests are in one list sorted by date.</p>'
       : group("Space between kids", choice("gap", same(GAPS), look.gap))
       + group("Kids", choice("side", [["false", "One below the other"], ["true", "Side by side"]], look.side)
@@ -671,7 +673,7 @@ function layoutPanel(look) {
 }
 
 function weatherPanel(look) {
-  return `<h2>Weather</h2><div class="gap">${group("Style", choice("view", Object.entries(VIEWS), look.view))}${group("Show", Object.entries(FACTS).map(([name, text]) =>
+  return `<h2>Weather</h2><div class="gap">${group("Style", choice("view", Object.entries(VIEWS), look.view))}${languageChoice(look)}${group("Show", Object.entries(FACTS).map(([name, text]) =>
       `<label class="pick"><input type="checkbox" data-fact="${name}" ${look.show.includes(name) ? "checked" : ""}>${text}</label>`).join(""))}</div>
     ${cityPanel()}`;
 }
@@ -720,7 +722,7 @@ const badgeHelp = look => `<label class="pick"><input type="checkbox" data-flag=
 
 function departuresPanel(entry) {
   const look = entry.look;
-  return `<h2>U-Bahn departures</h2><div class="gap">${group("Style", choice("view", Object.entries(BOARDS), look.view))}
+  return `<h2>U-Bahn departures</h2><div class="gap">${group("Style", choice("view", Object.entries(BOARDS), look.view))}${languageChoice(look)}
       ${look.view === "badges" ? badgeHelp(look) : ""}
       ${group("Two sides of the track", choice("split", Object.entries(SPLITS), look.split || ""))}
       ${look.split === "beside" && doc.portrait ? '<p class="soft">Side by side needs landscape. In portrait the sides stay one below the other.</p>' : ""}
@@ -765,10 +767,11 @@ function blockPanel(part) {
       <label>Date<input type="date" id="day" max="2099-12-31" value="${look.day}"></label>` : "")
     + (Object.keys(styles).length > 1 ? group("Style", choice("style", Object.entries(styles), look.style)) : "")
     + (kind === "tests" ? group("Kids", choice("kid", [["0", "All kids"], ...doc.kids.map(kid => [String(kid.id), esc(kid.name)])], look.kid)) : "")
+    + languageChoice(look)
     + group("Size of the block", `<div class="bar">${sizes}</div>`)
     + ("text" in look && !(kind === "waste" && look.style === "next") ? group("Size of the text", choice("text", Object.entries(TEXTS), look.text)) + flag("head", "Show a heading") : "")
     + (look.style === "badges" ? badgeHelp(look) : "")
-    + (kind === "date" ? group("Language", choice("lang", [["en", "English"], ["de", "German"]], look.lang || "en")) + flag("week", "Show the week number") : "")
+    + (kind === "date" ? flag("week", "Show the week number") : "")
     + group("Border", choice("frame", Object.entries(FRAMES), look.frame || "none"))
     + `<div class="bar">${button("twin", "Duplicate")}${button("removeItem", "Delete", 'class="bad"')}</div></div>`
     + (kind === "trains" ? stopPanel(look) : kind === "calendar" || kind === "waste" ? calendarPanel(kind, look)
@@ -873,6 +876,11 @@ $("files").onchange = async event => {
 
 // ---- what the buttons do
 
+// the two headings change with the language, but only while they are still the ones of this page
+function inLanguage(look, lang) {
+  const [from, to] = lang === "de" ? [SIDES, GERMAN_SIDES] : [GERMAN_SIDES, SIDES];
+  return { lang, ...("stop" in look ? { sides: sidesOf(look).map(side => to[from.indexOf(side)] ?? side) } : {}) };
+}
 const setLook = values => change(() => Object.assign(chosen()?.look || slide().look, values));
 function styleBlock(part, name, value) {
   const old = part.look.style, turned = name === "style" && value !== old && [old, value].includes("badges");  // a strip or a list
@@ -940,7 +948,7 @@ const actions = {
   center: () => change(() => chosen().x = 400),
   removeItem: () => { change(() => { slide().items = slide().items.filter(part => part.id !== item); item = null; }); toast("Deleted.", true); },
   tab: element => { tab = element.dataset.value; editing = null; bars(); side(); reveal(); },
-  look: element => chosen() ? change(() => styleBlock(chosen(), element.dataset.name, element.dataset.value)) : setLook({ [element.dataset.name]: element.dataset.name === "side" ? element.dataset.value === "true" : element.dataset.value }),
+  look: element => chosen() ? change(() => styleBlock(chosen(), element.dataset.name, element.dataset.value)) : element.dataset.name === "lang" ? setLook(inLanguage(slide().look, element.dataset.value)) : setLook({ [element.dataset.name]: element.dataset.name === "side" ? element.dataset.value === "true" : element.dataset.value }),
   shift: element => {
     const cols = [...slide().look.cols], place = cols.indexOf(element.dataset.value), other = place + Number(element.dataset.step);
     [cols[place], cols[other]] = [cols[other], cols[place]];
