@@ -223,6 +223,8 @@ const BLOCKS = {
     sizes: [[320, 112], [368, 176], [768, 288]], look: { style: "days", off: [], ...LISTED } },
   shopping: { name: "Shopping list", help: "What you still need to buy", styles: { list: "List" },
     sizes: [[240, 128], [288, 224], [368, 432]], look: { style: "list", ...LISTED } },
+  bitcoin: { name: "Bitcoin price", help: "In EUR, USD or both", styles: { both: "EUR and USD", eur: "EUR", usd: "USD" },
+    sizes: [[240, 80], [320, 128], [480, 192]], look: { style: "both" } },
 };
 const FRAMES = { none: "None", box: "Box", top: "Line on top", dots: "Dotted line on top" }, TEXTS = { small: "Small", medium: "Medium", large: "Large" };
 const STRIP = [[368, 80], [480, 96], [768, 112]];  // sizes of "Next trains" with badges side by side
@@ -765,7 +767,7 @@ function blockPanel(part) {
   return `<h2>${name}</h2><div class="gap">`
     + (kind === "countdown" ? `<label>Event<input id="event" maxlength="40" autocomplete="off" placeholder="Vacation" value="${esc(look.event)}"></label>
       <label>Date<input type="date" id="day" max="2099-12-31" value="${look.day}"></label>` : "")
-    + (Object.keys(styles).length > 1 ? group("Style", choice("style", Object.entries(styles), look.style)) : "")
+    + (Object.keys(styles).length > 1 ? group(kind === "bitcoin" ? "Currency" : "Style", choice("style", Object.entries(styles), look.style)) : "")
     + (kind === "tests" ? group("Kids", choice("kid", [["0", "All kids"], ...doc.kids.map(kid => [String(kid.id), esc(kid.name)])], look.kid)) : "")
     + languageChoice(look)
     + group("Size of the block", `<div class="bar">${sizes}</div>`)
@@ -777,7 +779,8 @@ function blockPanel(part) {
     + (kind === "trains" ? stopPanel(look) : kind === "calendar" || kind === "waste" ? calendarPanel(kind, look)
       : kind === "weather" ? cityPanel() : kind === "tests" ? '<p class="soft">You add and change tests on the School tests slide.</p>'
       : kind === "shopping" ? `<p>${info.shopping.length} to buy. <a href="/shopping">Open the shopping list</a></p>
-        <p class="soft">There you add and tick off items, and you find the steps for Siri.</p>` : "");
+        <p class="soft">There you add and tick off items, and you find the steps for Siri.</p>`
+      : kind === "bitcoin" ? '<p class="soft">Price from <a href="https://www.coinbase.com/">Coinbase</a>. The display gets a new price each time it shows this slide.</p>' : "");
 }
 
 function freePanel(entry) {

@@ -62,7 +62,13 @@ def ride(minutes, line="U92", to="Messe", late=None, **changes):
     return event | ({} if late is None else {"departureTimeEstimated": moment(minutes + late)}) | changes
 
 
+# shape of the Coinbase answer, from its documentation. The prices are invented.
+RATES = {"data": {"currency": "BTC", "rates": {"AED": "300000.5", "EUR": "81234.56", "USD": "95432.10"}}}
+
+
 def fake_fetch(url):
+    if isinstance(url, Request):
+        return RATES
     if "XML_STOPFINDER" in url:
         return STOPS
     if "XML_DM" in url:
@@ -1060,7 +1066,7 @@ class ServerTest(unittest.TestCase):
         self.calendar((1, 1, "Paper"), kind="waste")
         blocks = [self.block("weather"), self.block("trains", stop=STOP), self.block("tests"), self.block("date"),
                   self.block("countdown", event="Trip", day=DAYS[3]), self.block("waste"), self.block("calendar"),
-                  self.block("shopping")]
+                  self.block("shopping"), self.block("bitcoin")]
         slides = [self.block_slide(*[block | {"id": 1}], number=number + 1, name=f"Slide {number}")
                   for number, block in enumerate(blocks)]
         data = self.school_data(3)
@@ -1081,6 +1087,7 @@ class ServerTest(unittest.TestCase):
 
     def test_blocks_stay_inside_their_frame(self):
         long = "Sehr langer Text " * 3
+        server.store(bitcoin=json.dumps({"EUR": 1234567, "USD": 1234567}), bitcoin_at="1")
         server.store(forecast=json.dumps(server.parse_forecast(FORECAST)), fetched=str(time.time()))
         self.board(*[ride(number, f"U{number}", long, late=number) for number in range(1, 30)])
         self.calendar(*[(number // 3, "235900", long) for number in range(40)])
@@ -1104,7 +1111,7 @@ class ServerTest(unittest.TestCase):
                             (self.block("trains", stop=STOP), "No answer from VVS"), (self.block("tests"), "No upcoming tests"),
                             (self.block("countdown"), "Choose a date"), (self.block("waste"), "Add the waste dates"),
                             (self.block("calendar"), "Add a calendar"),
-                            (self.block("shopping"), "Nothing to buy")):
+                            (self.block("shopping"), "Nothing to buy"), (self.block("bitcoin"), "No Bitcoin price")):
             self.assertIn(text, self.words(self.block_slide(block)))
         self.calendar()
         self.assertIn("Nothing planned", self.words(self.block_slide(self.block("calendar"))))
@@ -1193,7 +1200,8 @@ class ServerTest(unittest.TestCase):
                 self.assertTrue(any(text in word for word in drawn), (text, drawn))
 
         check("Haltestelle wählen", "Keine Antwort vom VVS", "Keine Wetterdaten", "Keine Klassenarbeiten", "Datum wählen",
-              "Mülltermine hinzufügen", "Kalender hinzufügen", "Nichts zu kaufen", "Heute: Reise", "Tag bis", "Termin ist vorbei")
+              "Mülltermine hinzufügen", "Kalender hinzufügen", "Nichts zu kaufen", "Heute: Reise", "Tag bis", "Termin ist vorbei",
+              "Kein Bitcoin-Kurs")
         server.add_things([f"Ding {number}" for number in range(9)])
         self.calendar((0, 1, "Fest"), (1, 1, "Zoo"), *((n, 1, "Kino") for n in range(2, 9)))
         self.calendar((1, 1, "Papier"), (2, 1, "Rest"), kind="waste")
@@ -1207,7 +1215,8 @@ class ServerTest(unittest.TestCase):
         server.store(fetched=str(time.time() - server.WEATHER_LATE - 60))
         with closing(server.connect()) as db, db:
             db.execute("UPDATE calendars SET url = 'x', fetched = ?", (time.time() - server.CALENDAR_LATE - 60,))
-        check("Keine Abfahrten gefunden", "(Stand ", **data)
+        server.store(bitcoin=json.dumps({"EUR": 81235, "USD": 95432}), bitcoin_at="1")
+        check("Keine Abfahrten gefunden", "(Stand ", "Bitcoin (Stand ", "81.235 €", **data)
 
     def test_language_is_kept_and_starts_in_english(self):
         slides = [self.weather_slide(1), self.school_slide(2), self.departures_slide(3), self.block_slide(self.block("tests"), number=4)]
@@ -1333,6 +1342,32 @@ class ServerTest(unittest.TestCase):
             start = time.monotonic()
             server.get_ready(self.block_slide(*blocks))
         self.assertLess(time.monotonic() - start, 0.5)
+
+    def test_bitcoin_currencies(self):
+        server.refresh_bitcoin()
+        for look, texts in (({}, ["€81,235", "$95,432"]), ({"style": "eur"}, ["€81,235"]), ({"style": "usd"}, ["$95,432"]),
+                            ({"lang": "de"}, ["81.235 €", "95.432 $"])):
+            self.assertEqual(self.words(self.block_slide(self.block("bitcoin", **look)))[:-1], ["B", "Bitcoin", *texts])
+
+    def test_bitcoin_is_asked_for_only_when_needed_and_a_failure_keeps_the_old_price(self):
+        self.fetch("/image.raw", {"X-Wake": "timer"})
+        self.web.assert_not_called()  # no such block, no request
+        slide = self.block_slide(self.block("bitcoin"))
+        self.save(slides=[slide])
+        for _ in range(2):
+            self.fetch("/image.raw", {"X-Wake": "timer"})
+            self.web.assert_called_once()
+        server.store(bitcoin_at=str(time.time() - 3600))
+        for bad in (OSError("x"), {}, {"data": {"rates": {"EUR": "1"}}}, {"data": {"rates": {"EUR": "0", "USD": "0"}}},
+                    {"data": {"rates": {"EUR": "inf", "USD": "nan"}}}):
+            server.board_tried.clear()
+            with unittest.mock.patch.object(server, "fetch_json", side_effect=[bad]) as web:
+                self.fetch("/image.raw", {"X-Wake": "timer"})
+                self.fetch("/image.raw", {"X-Wake": "timer"})  # pauses after a failure
+                web.assert_called_once()
+            words = self.words(slide)
+            self.assertIn("€81,235", words)
+            self.assertIn("Bitcoin (as of ", " ".join(words))
 
     # ---- shopping list
 
