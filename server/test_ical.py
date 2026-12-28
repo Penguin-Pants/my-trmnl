@@ -76,6 +76,11 @@ class IcalTest(unittest.TestCase):
         self.assertEqual(starts, ["2027-03-22T17:00:00", "2027-03-29T17:00:00", "2027-04-05T17:00:00"])
         self.assertEqual(self.starts(";TZID=Unknown:20270322T170000", "FREQ=WEEKLY;UNTIL=20270405T150000Z"), starts)
 
+    def test_end_in_the_nights_of_the_clock_change(self):
+        for day in ("20270328", "20271031"):
+            [event] = self.read((f"DTSTART;TZID=Europe/Berlin:{day}T013000", f"DTEND;TZID=Europe/Berlin:{day}T043000"))
+            self.assertEqual((event[0][11:], event[1][11:]), ("01:30:00", "04:30:00"), day)
+
     def test_rules(self):
         day = ";VALUE=DATE:"
         for start, rule, wanted in (
@@ -107,6 +112,8 @@ class IcalTest(unittest.TestCase):
                   "EXDATE;TZID=Europe/Berlin:20270111T170000", "RDATE;TZID=Europe/Berlin:20270106T170000")
         moved = ("UID:1", "RECURRENCE-ID:20270118T160000Z", "DTSTART:20270119T160000Z", "SUMMARY:Swimming, moved")
         cancelled = ("UID:1", "RECURRENCE-ID:20270125T160000Z", "DTSTART:20270125T160000Z", "STATUS:CANCELLED")
+        bare = ("UID:1", "RECURRENCE-ID:20270125T160000Z", "STATUS:CANCELLED")  # a cancelled day needs no start
+        self.assertEqual(self.read(series, moved, bare), self.read(series, moved, cancelled))
         self.assertEqual([(event[0][5:13], event[3]) for event in self.read(series, moved, cancelled)],
                          [("01-04T17", "Swimming"), ("01-06T17", "Swimming"), ("01-19T17", "Swimming, moved"),
                           ("02-01T17", "Swimming")])

@@ -19,18 +19,18 @@ def read_events(text, first, last):
     if "BEGIN:VCALENDAR" not in text[:1000].upper():
         raise ValueError("no calendar")
     for event in events_of(text):
-        try:
-            start, length = span(event)
-        except (KeyError, ValueError, OverflowError):
-            continue  # one broken event must not hide the others
-        if (start.date() if isinstance(start, datetime) else start) < OLDEST:
-            continue
         number = event["UID"][0][1] if "UID" in event else ""
         if "RECURRENCE-ID" in event:  # one day of a series that was moved, renamed or cancelled
             try:
                 changed.setdefault(number, set()).update(moments(event["RECURRENCE-ID"]))
             except ValueError:
                 pass
+        try:
+            start, length = span(event)
+        except (KeyError, ValueError, OverflowError):
+            continue  # one broken event must not hide the others
+        if (start.date() if isinstance(start, datetime) else start) < OLDEST:
+            continue
         found.append((number, event, start, length))
     result = []
     for number, event, start, length in found:
@@ -44,7 +44,7 @@ def read_events(text, first, last):
             for moment in starts:
                 if left_out & {instant(moment), day_of(moment)}:
                     continue
-                begin, end = local(moment), local(moment + length)
+                begin, end = local(moment), local(instant(moment) + length)  # real hours, also when the clock changes
                 if day_of(end) >= first and day_of(begin) <= last:
                     result.append([begin.isoformat(), end.isoformat(), not isinstance(start, datetime), title or "Busy"])
         except (ValueError, OverflowError):
