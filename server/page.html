@@ -709,7 +709,7 @@ function mountainPanel(look) {
       United States 3DEP (formerly NED) and global GMTED2010 and SRTM terrain data courtesy of the U.S. Geological Survey.</p></details>`;
 }
 
-const WORD_HELP = `<p class="soft">A rare German word, explained in German. A new one every day. After 123 days the words start again.</p>
+const WORD_HELP = `<p class="soft">A rare German word, explained in German. A new one every day. After 365 days the words start again.</p>
     <p class="soft">The meanings and origins were compared with the <a href="https://www.dwds.de/">DWDS</a> dictionary.</p>`;
 const exampleChoice = (look, text) => `<label class="pick"><input type="checkbox" data-flag="example" ${look.example ? "checked" : ""}>${text}</label>`;
 const wordPanel = look => `<h2>German word</h2><div class="gap">${exampleChoice(look, "Show an example and the origin")}</div>${WORD_HELP}`;

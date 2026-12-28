@@ -2012,7 +2012,7 @@ def headword(draw, x, y, entry, size, width):
     while True:
         plain, bold = load_font(size, serif=True), load_font(size, bold=True, serif=True)
         article = f"{entry['article']} " if entry["article"] else ""
-        start = width_of(article, plain)
+        start = width_of(article, plain) or max(0, -bold.getbbox(entry["word"], anchor="ls")[0])  # the hook of a "j"
         if size <= 12 or start + width_of(entry["word"], bold) <= width:
             break
         size -= 2
