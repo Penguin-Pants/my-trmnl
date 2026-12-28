@@ -35,7 +35,8 @@ DEFAULTS = {"message": "Write a message on the web page.", "size": "medium", "mi
             "version": "0",  # goes up with every save, so two open pages cannot overwrite each other
             "slide": "0", "spot": "0",  # what the device shows now: slide number and its place in the list
             "city": "Stuttgart", "place": "Stuttgart, Baden-Württemberg, Deutschland",
-            "lat": "48.78232", "lon": "9.17702", "forecast": "", "fetched": "0"}
+            "lat": "48.78232", "lon": "9.17702", "forecast": "", "fetched": "0",
+            "bitcoin": "", "bitcoin_at": "0"}  # the last prices and their time
 MAX_KIDS, MAX_TESTS, MAX_SLIDES, MAX_ITEMS = 8, 200, 60, 30
 MAX_ID = 2**53 - 1  # the largest whole number that a browser keeps exactly
 # the server has no German locale
@@ -63,7 +64,8 @@ GERMAN = {  # every text that the server draws, except the ones that a person ty
     "{} is over": "{} ist vorbei", "Today: {}": "Heute: {}",
     "Waste collection": "Müllabfuhr", "No dates left": "Keine Termine mehr", "Add the waste dates": "Mülltermine hinzufügen",
     "Family calendar": "Familienkalender", "Nothing planned": "Nichts geplant", "Choose a calendar": "Kalender wählen",
-    "Add a calendar": "Kalender hinzufügen", "Shopping": "Einkaufen", "Nothing to buy": "Nichts zu kaufen"}
+    "Add a calendar": "Kalender hinzufügen", "Shopping": "Einkaufen", "Nothing to buy": "Nichts zu kaufen",
+    "No Bitcoin price": "Kein Bitcoin-Kurs"}
 COLUMNS = {"date": "Date", "days": "Days left", "subject": "Subject", "note": "Note", "kid": "Kid"}
 KID_GAPS = {"None": 0, "Small": 12, "Medium": 24, "Large": 48}
 NAME_HEIGHT = 38  # name of a kid
@@ -90,6 +92,8 @@ VVS_WAIT = 3  # the device gives up after about 5 seconds
 VVS_SPARE_AGE = 30 * 60  # the spare times, for when VVS does not answer, are never much older than this
 VVS_LATE = 5 * 60  # from then on the slide shows the time of the data
 MAX_DEPARTURES, MAX_DIRECTIONS = 100, 100
+BITCOIN = "https://api.coinbase.com/v2/exchange-rates?currency=BTC"  # one answer has all currencies, no key needed
+BITCOIN_FRESH, BITCOIN_LATE = 5 * 60, 15 * 60  # not asked for again before, shown with its time after
 CALENDAR_AGE = {"calendar": 30 * 60, "waste": 12 * 60 * 60}  # seconds between two requests
 CALENDAR_LATE = 24 * 60 * 60  # from then on the block shows the day of the data
 CALENDAR_DAYS = 400  # how far ahead events are kept
@@ -107,7 +111,8 @@ BLOCKS = {  # kind: (styles, first settings)
     "countdown": (("big", "line"), {"style": "big", "event": "", "day": ""}),
     "waste": (("next", "list"), {"style": "next", "off": []} | LIST_LOOK),
     "calendar": (("today", "days"), {"style": "days", "off": []} | LIST_LOOK),
-    "shopping": (("list",), {"style": "list"} | LIST_LOOK)}
+    "shopping": (("list",), {"style": "list"} | LIST_LOOK),
+    "bitcoin": (("both", "eur", "usd"), {"style": "both"})}
 BLOCK_FRAMES = ("none", "box", "top", "dots")
 BLOCK_TEXT = {"small": 20, "medium": 26, "large": 34}
 BLOCK_ROOM = {"land": (800, 448), "port": (480, 768)}  # the lines below belong to "Updated" and the battery
@@ -124,8 +129,8 @@ WEATHER_CODES = {  # WMO codes, from the Open-Meteo documentation
     80: "Light showers", 81: "Showers", 82: "Heavy showers", 85: "Snow showers", 86: "Snow showers",
     95: "Thunderstorm", 96: "Thunderstorm, hail", 97: "Heavy thunderstorm", 99: "Thunderstorm, hail"}
 weather_wanted = threading.Event()  # set after a save, so a new weather slide does not wait
-board_locks = {}  # stop -> lock, so one slow stop does not hold up the others
-board_tried = {}  # stop -> time of the last failure
+board_locks = {}  # stop or "bitcoin" -> lock, so one slow stop does not hold up the others
+board_tried = {}  # stop or "bitcoin" -> time of the last failure
 weather_lock = threading.Lock()  # so an old city's forecast cannot overwrite a new one
 SIZES = {"small": 32, "medium": 48, "large": 80, "huge": 130}
 MIN_FONT = 16
@@ -775,9 +780,30 @@ def stops_of(slide):
     return {look["stop"]["id"] for look in looks if look["stop"]}
 
 
+def refresh_bitcoin():
+    """Ask for the prices if the stored ones are not fresh. On failure the old ones stay."""
+    with board_locks.setdefault("bitcoin", threading.Lock()):
+        if (time.time() - float(load()["bitcoin_at"]) < BITCOIN_FRESH
+                or time.time() - board_tried.get("bitcoin", 0) < VVS_PAUSE):
+            return
+        try:
+            # some servers refuse the name that Python sends
+            rates = fetch_json(Request(BITCOIN, headers={"User-Agent": "price-reader/1.0"}))["data"]["rates"]
+            prices = {currency: round(float(rates[currency])) for currency in ("EUR", "USD")}
+            if min(prices.values()) <= 0:
+                raise ValueError("no price")
+        except (*WEATHER_ERRORS, OverflowError) as error:
+            board_tried["bitcoin"] = time.time()
+            print(f"bitcoin: {error!r}", flush=True)
+            return
+        store(bitcoin=json.dumps(prices), bitcoin_at=str(time.time()))
+
+
 def get_ready(slide):
-    """Get new departures for a slide that is about to be shown, but never let the device wait too long."""
+    """Get new departures and prices for a slide that is about to be shown, but never let the device wait too long."""
     workers = [threading.Thread(target=refresh_board, args=(stop,), daemon=True) for stop in stops_of(slide)]
+    if shows(slide, "bitcoin"):
+        workers.append(threading.Thread(target=refresh_bitcoin, daemon=True))
     for worker in workers:
         worker.start()
     end = time.monotonic() + VVS_WAIT
@@ -1919,6 +1945,38 @@ def block_shopping(image, draw, w, h, look, kids, tests):
     block_rows(draw, w, h, look, t("Shopping"), shopping_list()["items"], row, t("Nothing to buy"))
 
 
+def block_bitcoin(image, draw, w, h, look, kids, tests):
+    settings, t = load(), language(look)
+    if not settings["bitcoin"]:
+        say(draw, 0, h / 2, t("No Bitcoin price"), 26, w)
+        return
+    prices, fetched, title = json.loads(settings["bitcoin"]), float(settings["bitcoin_at"]), "Bitcoin"
+    if time.time() - fetched > BITCOIN_LATE:
+        title += f" ({as_of(fetched, t)})"
+    texts = []
+    for currency, sign in (("EUR", "€"), ("USD", "$")):
+        if look["style"] in ("both", currency.lower()):
+            number = f"{prices[currency]:,}"
+            texts.append(f"{number.replace(',', '.')} {sign}" if look["lang"] == "de" else sign + number)
+    side = min(h, w * 0.28, 120)
+    top = (h - side) / 2
+    draw.ellipse((0, top, side - 1, top + side - 1), fill=0)
+    # the font has no Bitcoin sign, so it is a B with two strokes that stand out at the top and the bottom
+    font = load_font(max(10, round(side * 0.6)), bold=True)
+    reach, pen = side * 0.33, max(1, round(side * 0.07))
+    for x in (side * 0.4, side * 0.54):
+        draw.rectangle((round(x), round(h / 2 - reach), round(x) + pen - 1, round(h / 2 + reach)), fill=1)
+    b_left, b_top, b_right, b_bottom = ink("B", font)
+    x, y = round((side - b_left - b_right) / 2), round((h - b_top - b_bottom) / 2)
+    draw.rectangle((x + b_left, y + b_top, x + b_right - 1, y + b_bottom - 1), fill=0)
+    draw.text((x, y), "B", font=font, fill=1)
+    left, part = side + 12, h / (len(texts) + 0.6)
+    say(draw, left, part * 0.3, title, min(28, part * 0.5), w - left)
+    size = min(fitted(text, max(12, round(min(part * 0.8, 90))), w - left).size for text in texts)
+    for number, text in enumerate(texts):
+        say(draw, left, part * (number + 1.1), text, size, w - left)
+
+
 def draw_block(item, size, kids, tests):
     """A block as a picture of its own, so nothing can reach over its edge."""
     image, look = Image.new("1", size, 1), item["look"]
@@ -1928,7 +1986,7 @@ def draw_block(item, size, kids, tests):
     inner = Image.new("1", (w - 2 * side, h - top - (top if side else 0)), 1)
     paint = {"weather": block_weather, "trains": block_trains, "tests": block_tests, "date": block_date,
              "countdown": block_countdown, "waste": block_waste, "calendar": block_calendar,
-             "shopping": block_shopping}[item["kind"]]
+             "shopping": block_shopping, "bitcoin": block_bitcoin}[item["kind"]]
     paint(inner, ImageDraw.Draw(inner), *inner.size, look, kids, tests)
     image.paste(inner, (side, top))
     if side:
