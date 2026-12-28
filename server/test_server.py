@@ -327,6 +327,75 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(seconds("2027-10-31T02:10", True, 5, fold=1, end="02:30"), 20 * 60)
         self.assertEqual(seconds("2027-10-30T06:00", True, 1440), 24 * 3600)
 
+    def test_night_slide_is_shown_from_the_start_to_the_end_of_the_sleep_period(self):
+        night = self.text_slide(3, "Good night", night=True)
+        self.save(slides=[self.text_slide(1), night, self.text_slide(2)], quiet={"on": True, "from": "23:00", "to": "06:00"})
+        drawn, now = [], datetime(2027, 1, 4)
+        real_render = server.render
+
+        class Clock(datetime):
+            @classmethod
+            def now(cls, zone=None):
+                return now
+
+        def render(slide, *rest):
+            drawn.append(slide["id"])
+            return real_render(slide, *rest)
+
+        def ask(clock, wake="timer"):
+            nonlocal now
+            now = datetime.fromisoformat(f"2027-01-04T{clock}")
+            seconds = int(self.fetch("/image.raw", {"X-Wake": wake})[0]["X-Sleep-Seconds"])
+            return drawn[-1], seconds, int(server.load()["slide"])
+        hour = 3600
+        with unittest.mock.patch.object(server, "datetime", Clock), unittest.mock.patch.object(server, "render", render):
+            self.assertEqual(ask("21:00:00", "power"), (1, hour, 1))
+            self.assertEqual(ask("22:00:00"), (2, hour, 2))
+            self.assertEqual(ask("22:20:00"), (1, 40 * 60, 1))  # wakes at 23:00 for the night slide
+            self.assertEqual(ask("22:54:59"), (2, 301, 2))
+            self.assertEqual(ask("22:55:00"), (3, 7 * hour + 300, 2))  # the clock of the device was fast
+            self.assertEqual(ask("23:00:10"), (3, 7 * hour - 10, 2))  # the place in the list stays
+            self.assertEqual(ask("02:00:00", "power"), (3, 4 * hour, 2))
+            self.assertEqual(ask("02:00:00", "button"), (1, hour, 1))  # then the night slide comes back
+            self.assertEqual(ask("03:00:00"), (3, 3 * hour, 1))
+            self.assertEqual(ask("05:30:00", "button"), (2, 30 * 60, 2))
+            self.assertEqual(ask("05:54:59"), (3, 301, 2))
+            self.assertEqual(ask("05:55:00"), (1, hour, 1))
+            self.assertEqual(ask("06:00:00"), (2, hour, 2))
+            self.save(minutes=1440)
+            self.assertEqual(ask("06:00:00"), (1, 17 * hour, 1))
+            self.save(quiet={"on": True, "from": "13:00", "to": "14:30"})  # by day
+            self.assertEqual(ask("13:00:00"), (3, 1.5 * hour, 1))
+            self.save(quiet={"on": False, "from": "13:00", "to": "14:30"}, minutes=60)
+            self.assertEqual(ask("13:00:00"), (2, hour, 2))
+            self.save(quiet={"on": True, "from": "13:00", "to": "14:30"},
+                      slides=[self.text_slide(1), night | {"hidden": True}, self.text_slide(2)])
+            self.assertEqual(ask("13:00:00"), (1, 1.5 * hour, 1))  # as without a night slide
+
+    def test_a_slow_answer_does_not_move_the_end_of_the_night(self):
+        self.save(slides=[self.text_slide(1), self.text_slide(2, night=True)], quiet={"on": True, "from": "23:00", "to": "06:00"})
+        ticks = {"now": datetime(2027, 1, 4, 5, 54, 59)}
+
+        class Clock(datetime):
+            @classmethod
+            def now(cls, zone=None):
+                ticks["now"] += timedelta(seconds=0.4)  # the time goes on while the picture is drawn
+                return ticks["now"]
+        with unittest.mock.patch.object(server, "datetime", Clock):
+            for start, seconds in (("05:54:59", 301), ("22:54:59", 301)):
+                ticks["now"] = datetime.fromisoformat(f"2027-01-04T{start}")
+                self.assertAlmostEqual(int(self.fetch("/image.raw", {"X-Wake": "timer"})[0]["X-Sleep-Seconds"]), seconds, delta=2)
+
+    def test_night_slide_comes_back_and_only_one_is_allowed(self):
+        day, night = self.text_slide(1), self.text_slide(2, night=True)
+        self.save(slides=[day, night])
+        self.assertEqual(server.document()["slides"], [day, night])
+        self.assertEqual(json.loads(self.fetch("/state")[1])["next"], 1)
+        for slides in ([night], [day | {"hidden": True}, night], [day, night, night | {"id": 3}]):
+            self.assertTrue(self.refused_save(slides=slides))
+        self.assertEqual(server.document()["slides"], [day, night])
+        self.assertNotIn("night", server.check_slide(day | {"night": False}, set(), server.LANDSCAPE))
+
     def test_moved_hidden_and_deleted_slides_do_not_break_the_order(self):
         one, two, three = (self.text_slide(number) for number in (1, 2, 3))
         self.save(slides=[one, two, three])

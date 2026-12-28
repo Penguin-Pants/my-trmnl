@@ -258,11 +258,12 @@ const toStored = (x, y) => ({ x: Math.round(x * 800 / slideSize()[0]), y: Math.r
 const shotOf = id => shots[id]?.portrait === doc.portrait ? shots[id] : undefined;  // not a picture of the other shape
 const chosen = () => (slide().items || []).find(entry => entry.id === item);
 const upcoming = () => doc.tests.filter(test => test.date >= inDays(0)).sort((a, b) => a.date < b.date ? -1 : a.date > b.date ? 1 : a.id - b.id);
-const visible = entry => !entry.hidden && !(entry.type === "tests" && !upcoming().length);
-const lastVisible = entry => !entry.hidden && doc.slides.filter(other => !other.hidden).length < 2;
+const visible = entry => !entry.hidden && !entry.night && !(entry.type === "tests" && !upcoming().length);
+const lastVisible = entry => !entry.hidden && !entry.night && doc.slides.filter(other => !other.hidden && !other.night).length < 2;
+const asleep = entry => entry.night && !entry.hidden && doc.quiet.on;  // the device shows it in the sleep period
 const nameOf = entry => entry.type === "tests" ? "School tests" : entry.type === "weather" ? "Weather"
   : entry.type === "departures" ? entry.look.stop?.name || "U-Bahn"
-  : entry.name?.trim() || (entry.photo ? "Photo" : entry.items.find(part => part.kind === "text" && part.text.trim())?.text
+  : entry.name?.trim() || (entry.night && "Good night") || (entry.photo ? "Photo" : entry.items.find(part => part.kind === "text" && part.text.trim())?.text
     || entry.items.filter(part => BLOCKS[part.kind]).map(part => BLOCKS[part.kind].name).join(", ") || (entry.items.length ? "Symbols" : "Blank"));
 const has = (entry, kind) => entry.type === kind || (entry.items || []).some(part => part.kind === kind);
 // the settings of a departures page or of the chosen train block
@@ -514,6 +515,8 @@ const move = (id, to) => change(() => {
   const [entry] = doc.slides.splice(doc.slides.findIndex(other => other.id === id), 1);
   doc.slides.splice(to, 0, entry);
 });
+const nightItems = () => [["symbol", "☾", "huge", 400, 150], ["text", "Good night", "large", 400, 320], ["symbol", "★", "small", 240, 90],
+  ["symbol", "★", "medium", 580, 110], ["symbol", "★", "small", 530, 210]].map(([kind, text, size, x, y]) => ({ id: newId(), kind, text, size, x, y }));
 const freeSlide = photo => ({ id: newId(), type: "free", hidden: false, photo, crop: 50, items: [] });
 
 // ---- drawing the page
@@ -525,8 +528,8 @@ const pressed = condition => `aria-pressed="${Boolean(condition)}"`;
 function strip() {
   const scroll = [$("strip").scrollLeft, $("strip").scrollTop];
   $("strip").innerHTML = doc.slides.map((entry, place) => {
-    const label = entry.hidden ? "Hidden" : visible(entry) ? nameOf(entry) : "Skipped, no tests";
-    return `<li data-id="${entry.id}" draggable="true" class="${visible(entry) ? "" : "off"}"><span>${place + 1}</span>
+    const label = entry.hidden ? "Hidden" : entry.night ? asleep(entry) ? `Sleep, ${doc.quiet.from}` : "Sleep is off" : visible(entry) ? nameOf(entry) : "Skipped, no tests";
+    return `<li data-id="${entry.id}" draggable="true" class="${visible(entry) || asleep(entry) ? "" : "off"}"><span>${place + 1}</span>
       <button data-act="pick" aria-current="${entry.id === selected}" aria-label="Slide ${place + 1}, ${esc(nameOf(entry))}">
       <img alt="" draggable="false" src="${shotOf(entry.id)?.png || "data:,"}"><small><span>${esc(label)}</span>${entry.id === info.next ? " <b>Next</b>" : ""}</small></button></li>`;
   }).join("");
@@ -792,8 +795,11 @@ function freePanel(entry) {
   if (entry.photo) content += `<h2>Photo</h2><label>Crop position<input type="range" id="crop" min="0" max="100" value="${entry.crop}"></label>
     <p class="soft">Or drag the photo on the slide. The slide changes while you move it.</p>${button("removePhoto", "Remove photo")}`;
   if (part || panel) return content;
+  const help = entry.night ? `<p class="soft">${doc.quiet.on ? `The device gets this screen at ${doc.quiet.from} and keeps it until ${doc.quiet.to}. It is not shown at other times.`
+      : "Sleep is off, so the device does not show this screen. Tick Sleep at the top of the page."}</p>
+    <p class="soft">The button on the device still shows the next slide. This screen then comes back after ${doc.minutes} min.</p>` : "";
   const label = each => BLOCKS[each.kind]?.name || `${each.kind === "text" ? "Text" : "Symbol"}: ${esc(each.text)}`;
-  return `<h2>${entry.items.length || entry.photo ? "Edit this slide" : "Blank slide"}</h2><div class="gap"><label>Name of this slide (optional)<input id="name" maxlength="40" autocomplete="off"
+  return `<h2>${entry.night ? "Good night screen" : entry.items.length || entry.photo ? "Edit this slide" : "Blank slide"}</h2>${help}<div class="gap"><label>Name of this slide (optional)<input id="name" maxlength="40" autocomplete="off"
       value="${esc(entry.name || "")}"></label></div>`
     + (entry.items.length ? `<p>Tap a part to change it.</p>${entry.items.map(each => `<div class="row"><button class="open" data-act="choose" data-id="${each.id}">${label(each)}</button></div>`).join("")}`
       : entry.photo ? "" : "<p>Add blocks, text, a symbol or a photo with the buttons above the slide.</p>") + content;
@@ -837,10 +843,11 @@ function menu(show) {
   $("new").setAttribute("aria-expanded", show);
   if (!show) return;
   const entry = (act, title, text, type) => {
-    const there = type && doc.slides.some(other => other.type === type);
+    const there = type && doc.slides.some(other => type === "night" ? other.night : other.type === type);
     return button(act, `${title}<small>${there ? "Already in your slides" : text}</small>`, off(there));
   };
   $("menu").innerHTML = entry("newBlank", "Blank slide", "Arrange blocks, text, symbols or a photo")
+    + entry("newNight", "Good night screen", "Shown while the device sleeps", "night")
     + entry("newPhotos", "Photos", "Choose one or several. Each gets a slide.")
     + entry("newWeather", "Weather", "Forecast for your city", "weather")
     + entry("newTests", "School tests", "List of upcoming tests", "tests")
@@ -917,7 +924,7 @@ const actions = {
   removePhoto: () => change(() => slide().photo = null),
   earlier: () => move(slide().id, doc.slides.indexOf(slide()) - 1),
   later: () => move(slide().id, doc.slides.indexOf(slide()) + 1),
-  duplicate: () => insert([{ ...copy(slide()), id: newId() }]),
+  duplicate: () => insert([{ ...copy(slide()), id: newId(), night: undefined }]),  // only one is for the night
   hide: () => change(() => slide().hidden = !slide().hidden),
   remove: () => {
     const place = doc.slides.indexOf(slide()), kind = slide().type;
@@ -968,6 +975,7 @@ const actions = {
     toast("Kid and tests deleted.", true);
   },
   newBlank: () => insert([freeSlide(null)]),
+  newNight: () => insert([{ ...freeSlide(null), night: true, items: nightItems() }]),
   newPhotos: () => choosePhotos("new"),
   newWeather: () => insert([{ id: newId(), type: "weather", hidden: false, look: copy(WEATHER_LOOK) }]),
   newTests: () => insert([{ id: newId(), type: "tests", hidden: false, look: copy(TESTS_LOOK) }]),
