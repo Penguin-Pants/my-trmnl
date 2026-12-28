@@ -118,6 +118,7 @@ BLOCK_TEXT = {"small": 20, "medium": 26, "large": 34}
 BLOCK_ROOM = {"land": (800, 448), "port": (480, 768)}  # the lines below belong to "Updated" and the battery
 BLOCK_LEAST = (96, 32)
 SYMBOLS = "★♥☺☀☁☂❄⚡☾✿♪☕✈☎✉✏✂⌂⚑♛✓✗⚠⚙→←↑↓"  # all are in DejaVu Sans; page.html has the same list
+NIGHT_EARLY = 5 * 60  # the clock of the device is not exact: this close to the sleep period or its end is close enough
 WEATHER_MAX_AGE = 30 * 60  # about 48 requests a day
 WEATHER_LATE = 2 * 60 * 60  # from then on the slide shows the time of the data
 WEATHER_EXPIRED = 24 * 60 * 60
@@ -388,7 +389,8 @@ def check_slide(data, photos, screen):
         if not isinstance(data["items"], list) or len(data["items"]) > MAX_ITEMS:
             raise Refused(f"A slide can have up to {MAX_ITEMS} blocks, texts and symbols.")
         name = clean(data.get("name", ""), 40, "The name of the slide", empty=True)
-        return slide | ({"name": name} if name else {}) | {
+        # a night slide is only shown in the sleep period
+        return slide | ({"name": name} if name else {}) | ({"night": True} if data.get("night") is True else {}) | {
             "photo": photo, "crop": whole(data["crop"], 0, 100),
             "items": unique([check_item(item, screen) for item in data["items"]])}
     look = data["look"]
@@ -443,8 +445,10 @@ def check_slides(data, photos, screen):
     slides = unique([check_slide(slide, photos, screen) for slide in data["slides"]])
     if len(slides) > MAX_SLIDES:
         raise Refused(f"You can have up to {MAX_SLIDES} slides.")
-    if all(slide["hidden"] for slide in slides):
+    if all(slide["hidden"] or slide.get("night") for slide in slides):
         raise Refused("At least one slide must be visible.")
+    if sum("night" in slide for slide in slides) > 1:
+        raise Refused("Only one slide can be the good night screen.")
     kinds = [slide["type"] for slide in slides]
     if kinds.count("weather") > 1 or kinds.count("tests") > 1:
         raise Refused("Weather and school tests can each be on one slide only.")
@@ -557,9 +561,10 @@ def select(advance):
     """(slide, place) for the next timed or button update, or for the current one."""
     settings, doc = load(), document()
     slides, empty = doc["slides"], not upcoming_tests(doc["tests"])
-    shown = [not slide["hidden"] and not (slide["type"] == "tests" and empty) for slide in slides]
+    visible = [not slide["hidden"] and not slide.get("night") for slide in slides]
+    shown = [seen and not (slide["type"] == "tests" and empty) for seen, slide in zip(visible, slides)]
     if not any(shown):
-        shown = [not slide["hidden"] for slide in slides]
+        shown = visible
     here = next((place for place, slide in enumerate(slides) if slide["id"] == int(settings["slide"])), None)
     if here is None:
         start = int(settings["spot"])  # the slide was deleted: its place now has the one after it
@@ -2104,17 +2109,42 @@ def to_png(image):
     return out.getvalue()
 
 
+def in_quiet(quiet, moment):
+    clock = moment.strftime("%H:%M")
+    if quiet["from"] < quiet["to"]:
+        return quiet["from"] <= clock < quiet["to"]
+    return clock >= quiet["from"] or clock < quiet["to"]  # over midnight
+
+
+def night_slide(doc):
+    """The slide for the sleep period, or None."""
+    return next((slide for slide in doc["slides"] if slide.get("night") and not slide["hidden"] and doc["quiet"]["on"]), None)
+
+
+def is_night(doc, now, wake):
+    """True if the device gets the night slide now. The button still shows the next slide."""
+    soon = datetime.fromtimestamp(now.timestamp() + NIGHT_EARLY)
+    return bool(night_slide(doc)) and wake != "button" and in_quiet(doc["quiet"], soon)
+
+
+def night_seconds(doc, now, night):
+    """How long the device sleeps if there is a night slide: it also wakes at the start of the sleep period to get it."""
+    def until(clock):
+        hour, minute = map(int, clock.split(":"))
+        moment = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+        if moment.timestamp() <= now.timestamp() + NIGHT_EARLY:
+            moment += timedelta(days=1)
+        return math.ceil(moment.timestamp() - now.timestamp())
+    end = until(doc["quiet"]["to"])
+    return min(24 * 60 * 60, end if night else min(doc["minutes"] * 60, until(doc["quiet"]["from"]), end))
+
+
 def sleep_seconds(doc, now):
     """How long the device sleeps. An update that would fall in the sleep period moves to its end."""
     # real seconds, because a night can have a change to or from summer time
     seconds, quiet, day = doc["minutes"] * 60, doc["quiet"], 24 * 60 * 60
     wake = datetime.fromtimestamp(now.timestamp() + seconds)
-    clock = wake.strftime("%H:%M")
-    if quiet["from"] < quiet["to"]:
-        asleep = quiet["from"] <= clock < quiet["to"]
-    else:  # over midnight
-        asleep = clock >= quiet["from"] or clock < quiet["to"]
-    if not quiet["on"] or not asleep:
+    if not quiet["on"] or not in_quiet(quiet, wake):
         return seconds
     hour, minute = map(int, quiet["to"].split(":"))
     end = wake.replace(hour=hour, minute=minute, second=0, microsecond=0)
@@ -2178,14 +2208,19 @@ class Handler(BaseHTTPRequestHandler):
             remember_device(self.headers)
             self.log_message("device battery=%s wake=%s", self.headers.get("X-Battery"), self.headers.get("X-Wake"))
             wake = self.headers.get("X-Wake")
-            slide, place = select(wake in ("timer", "button"))
-            if wake in ("timer", "button", "power"):  # other requests change nothing
-                store(slide=str(slide["id"]), spot=str(place))
+            doc, now = document(), datetime.now()  # one time for all: a minute can end while the picture is drawn
+            night = is_night(doc, now, wake)
+            if night:  # the other slides go on in the morning where they were
+                slide = night_slide(doc)
+            else:
+                slide, place = select(wake in ("timer", "button"))
+                if wake in ("timer", "button", "power"):  # other requests change nothing
+                    store(slide=str(slide["id"]), spot=str(place))
             get_ready(slide)
             doc = document()
             image = render(slide, doc["kids"], doc["tests"], doc["portrait"])
-            self.reply("application/octet-stream", panel_bytes(image),
-                       {"X-Sleep-Seconds": str(sleep_seconds(doc, datetime.now()))})
+            seconds = night_seconds(doc, now, night) if night_slide(doc) else sleep_seconds(doc, datetime.now())
+            self.reply("application/octet-stream", panel_bytes(image), {"X-Sleep-Seconds": str(seconds)})
         else:
             self.send_error(404)
 
