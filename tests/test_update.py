@@ -77,6 +77,7 @@ class UpdateTests(unittest.TestCase):
     def test_goes_back_when_the_new_version_fails(self):
         cases = {"start": {"server": "broken"}, "no answer": {"server": "silent"},
                  "other volume": {"compose_yaml": "other-volume"}}
+        (self.app / "mine.txt").write_text("keep")
         for name, files in cases.items():
             with self.subTest(name):
                 shutil.rmtree(self.home / "my-trmnl-main", ignore_errors=True)
@@ -85,6 +86,8 @@ class UpdateTests(unittest.TestCase):
                 self.assertEqual(done.returncode, 1)
                 self.assertIn("before is running again", done.stderr)
                 self.assertEqual((self.app / "server.py").read_text(), "old")
+                self.assertFalse((self.app / "assets").exists())  # the new version added it
+                self.assertEqual((self.app / "mine.txt").read_text(), "keep")
                 self.assertEqual((self.app / "compose.yaml").read_text(),
                                  (ROOT / "server" / "compose.yaml").read_text())
 

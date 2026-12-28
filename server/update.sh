@@ -42,7 +42,12 @@ answers() {
 }
 
 put_back() {  # the files from before the update
-  cp -r --remove-destination "$1"/* . 2> /dev/null || true
+  local file
+  cp -r --remove-destination "$1"/old/* . 2> /dev/null || true
+  for file in "$1"/new/*; do  # only what this update added: Docker could still use it
+    file=${file##*/}
+    [ -e "$1/old/$file" ] || rm -rf -- "./$file"
+  done
 }
 
 update() {
@@ -69,13 +74,13 @@ update() {
   done
   # --remove-destination: bash still reads the old update.sh while the new one is put in place
   if ! cp -r --remove-destination "$work"/new/* .; then
-    put_back "$work/old"
+    put_back "$work"
     echo "UPDATE FAILED. The new files could not be copied, so nothing changed on the running server." >&2
     return 1
   fi
 
   if ! docker compose build --quiet; then
-    put_back "$work/old"
+    put_back "$work"
     echo "UPDATE FAILED. The build did not work, so nothing changed on the running server." >&2
     return 1
   fi
@@ -87,7 +92,7 @@ update() {
   echo "The new version did not start. Its last messages:" >&2
   docker compose logs --tail 20 trmnl >&2 || true
   echo "Going back to the version from before..." >&2
-  put_back "$work/old"
+  put_back "$work"
   if docker compose up -d --build && answers; then
     echo "UPDATE FAILED. The version from before is running again. Your data is safe." >&2
   else
