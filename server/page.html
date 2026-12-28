@@ -48,13 +48,23 @@ nav{background:var(--pane);border-right:1px solid var(--line);display:flex;flex-
 #strip .off img{opacity:.3}
 #strip small{font-size:13px;color:var(--soft);display:flex;justify-content:space-between;padding-top:2px;gap:4px}
 #strip small span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-#strip b{color:var(--act)}
+#strip b{color:var(--act);flex:none}
 #menu{position:absolute;top:60px;left:12px;z-index:5;width:250px;background:var(--pane);border:1px solid var(--line);border-radius:8px;box-shadow:0 8px 24px #0005;padding:6px}
 #menu button{display:block;width:100%;border:0;text-align:left;padding:7px 10px}
 #menu small{display:block;color:var(--soft);font-size:13px}
 #work{overflow:auto;padding:12px 20px 20px;display:flex;flex-direction:column;gap:12px}
 .bar{display:flex;flex-wrap:wrap;gap:6px}
 #acts{justify-content:center}
+#work{position:relative}
+#add{position:absolute;top:62px;left:20px;z-index:6;width:min(520px,calc(100% - 40px));background:var(--pane);border:1px solid var(--line);border-radius:8px;box-shadow:0 8px 24px #0005;padding:8px;display:grid;grid-template-columns:1fr 1fr}
+#add button{border:0;text-align:left;padding:7px 10px;line-height:1.3}
+#add small{display:block;color:var(--soft);font-size:13px}
+#hint{margin:0;text-align:center}
+#hint:empty{display:none}
+#lines{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
+#lines path{fill:none;vector-effect:non-scaling-stroke}
+#lines .grid{stroke:#1746c940}
+#lines .guide{stroke:#d6006c;stroke-width:2}
 #stage{position:relative;width:100%;max-width:calc((100dvh - 250px)*var(--shape));margin:0 auto;flex:none;border:1px solid var(--line);box-shadow:0 2px 10px #0003;background:#fff}
 #stage>img{display:block;width:100%;aspect-ratio:var(--shape);-webkit-user-drag:none;user-select:none}
 #stage.crop>img{cursor:ns-resize;touch-action:none}
@@ -62,7 +72,10 @@ nav{background:var(--pane);border-right:1px solid var(--line);display:flex;flex-
 .item{position:absolute;transform:translate(-50%,-50%);border:2px dashed transparent;min-height:0!important;padding:0!important;background:none!important;border-radius:3px;cursor:move!important;touch-action:none}
 .item.part[aria-pressed=false]{touch-action:pan-y}
 .item:hover{border-color:#1746c988}
-.item[aria-pressed=true]{border:2px solid #1746c9!important}
+.item[aria-pressed=true]{border:2px solid #1746c9!important;z-index:2}
+.item i{display:none;position:absolute;right:-18px;bottom:-18px;width:36px;height:36px;cursor:nwse-resize;touch-action:none}
+.item i::after{content:"";position:absolute;inset:9px;background:#1746c9;border:2px solid #fff;border-radius:50%}
+.item[aria-pressed=true] i{display:block}
 aside{background:var(--pane);border-left:1px solid var(--line);padding:16px;overflow:auto}
 .syms{display:grid;grid-template-columns:repeat(auto-fill,minmax(46px,1fr));gap:6px;margin-bottom:14px}
 .syms button{padding:0;display:grid;place-items:center}
@@ -104,6 +117,8 @@ nav{height:auto;position:relative;border-right:0;border-bottom:1px solid var(--l
 #strip li.over{border-left-color:var(--act)}
 #strip li.under{border-right-color:var(--act)}
 #menu{top:88px}
+#add{left:12px;width:calc(100% - 24px);top:58px}
+#add button{padding:7px 6px}
 #work{padding:10px 12px}
 .bar button{padding:0 10px;flex:1 0 auto}
 aside{margin:0 0 90px;border-radius:0}}
@@ -131,12 +146,15 @@ body.portrait #strip img{width:104px;max-width:100%}
 </nav>
 <section id="work" aria-label="Selected slide">
 <div class="bar" id="bar"></div>
-<div id="stage"><img alt="The slide as the device shows it" draggable="false"></div>
+<div id="add" hidden></div>
+<div id="stage"><img alt="The slide as the device shows it" draggable="false"><svg id="lines" aria-hidden="true" preserveAspectRatio="none"></svg></div>
+<p class="soft" id="hint"></p>
 <div class="bar" id="acts"></div>
 </section>
 <aside id="side" aria-label="Edit"></aside>
 </main>
 <input type="file" id="files" accept="image/jpeg,image/png" multiple hidden>
+<input type="file" id="dates" accept=".ics,text/calendar" hidden>
 <div id="toast" role="status" hidden></div>
 <script>
 "use strict";
@@ -185,6 +203,28 @@ const SPLITS = { "": "All together", below: "One below the other", beside: "Side
 const SIDES = ["Towards Hauptbahnhof", "Away from Hauptbahnhof"];
 const DEPARTURES_LOOK = { view: "rows", stop: null, lines: [], split: "", sides: SIDES };
 
+// Small blocks. The server checks and draws them: its BLOCKS and BLOCK_ROOM must match.
+const LISTED = { text: "medium", head: true };
+const BLOCKS = {
+  weather: { name: "Weather", help: "Now, today or the next days", styles: { now: "Now", today: "Now and today", days: "Next 3 days" },
+    sizes: [[192, 96], [368, 128], [480, 208]], look: { style: "today" } },
+  trains: { name: "Next trains", help: "U-Bahn from your stop", styles: { list: "List by time", rows: "One row per direction" },
+    sizes: [[320, 128], [384, 224], [480, 304]], look: { style: "list", stop: null, lines: [], ...LISTED } },
+  tests: { name: "School tests", help: "The next tests", styles: { list: "List" },
+    sizes: [[320, 112], [368, 176], [560, 240]], look: { style: "list", kid: 0, ...LISTED } },
+  date: { name: "Date", help: "Weekday, date and week", styles: { line: "One line", sheet: "Calendar sheet" },
+    sizes: [[320, 48], [480, 48], [768, 80]], look: { style: "line", week: true } },
+  countdown: { name: "Countdown", help: "Days until an event", styles: { big: "Big number", line: "One line" },
+    sizes: [[192, 112], [288, 144], [384, 208]], look: { style: "big", event: "", day: "" } },
+  waste: { name: "Waste collection", help: "Which bin goes out next", styles: { next: "Next collection", list: "List" },
+    sizes: [[320, 64], [368, 80], [368, 176]], look: { style: "next", off: [], ...LISTED } },
+  calendar: { name: "Family calendar", help: "Today or the next days", styles: { today: "Today", days: "Next 14 days" },
+    sizes: [[320, 112], [368, 176], [768, 288]], look: { style: "days", off: [], ...LISTED } },
+};
+const FRAMES = { none: "None", box: "Box", top: "Line on top" }, TEXTS = { small: "Small", medium: "Medium", large: "Large" };
+const ROOM = { land: [800, 448], port: [480, 768] }, LEAST = [96, 32], STEP = 16;  // the grid has 50 x 30 squares of 16 dots
+const snap = value => Math.round(value / STEP) * STEP;
+
 const $ = id => document.getElementById(id);
 // every text from the server passes through here before it becomes HTML
 const esc = text => String(text).replace(/[&<>"']/g, char => `&#${char.charCodeAt()};`);
@@ -201,6 +241,7 @@ let info;           // what only the server changes: next, city, place, seen, ba
 let photos = {};    // number -> [width, height]
 let selected = 0, item = null, panel = "", tab = "list", editing = null;
 let lastKid = 0, lastDate = inDays(7), undoList = [], drag = null, typing = null, uploadTarget = "new", found = [];
+let grid = false, forgetting = 0;
 const shots = {};   // slide number -> { key, portrait, png, boxes, stop, directions }: pictures from the server
 
 let lastId = 0;
@@ -217,7 +258,12 @@ const visible = entry => !entry.hidden && !(entry.type === "tests" && !upcoming(
 const lastVisible = entry => !entry.hidden && doc.slides.filter(other => !other.hidden).length < 2;
 const nameOf = entry => entry.type === "tests" ? "School tests" : entry.type === "weather" ? "Weather"
   : entry.type === "departures" ? entry.look.stop?.name || "U-Bahn"
-  : entry.photo ? "Photo" : entry.items.find(part => part.kind === "text" && part.text.trim())?.text || (entry.items.length ? "Symbols" : "Blank");
+  : entry.name?.trim() || (entry.photo ? "Photo" : entry.items.find(part => part.kind === "text" && part.text.trim())?.text
+    || entry.items.filter(part => BLOCKS[part.kind]).map(part => BLOCKS[part.kind].name).join(", ") || (entry.items.length ? "Symbols" : "Blank"));
+const has = (entry, kind) => entry.type === kind || (entry.items || []).some(part => part.kind === kind);
+// the settings of a departures page or of the chosen train block
+const board = () => slide().type === "departures" ? slide().look : chosen()?.kind === "trains" ? chosen().look : undefined;
+const shape = () => doc.portrait ? "port" : "land";
 
 // ---- talking to the server
 
@@ -309,8 +355,10 @@ function replace(data) {
 // Ask the server for the picture of a slide, one at a time. The selected slide goes first,
 // and while you drag or type only the newest state is drawn.
 const keyOf = entry => JSON.stringify([doc.portrait, entry.type, entry.photo, entry.crop, entry.items, entry.look,
-  entry.type === "tests" && [doc.kids, doc.tests, inDays(0)], entry.type === "weather" && [info.place, info.fetched],
-  entry.type === "departures" && Math.floor(Date.now() / 3e5)]);  // new departures every 5 minutes
+  has(entry, "tests") && [doc.kids, doc.tests], entry.items?.length && inDays(0), entry.type === "tests" && inDays(0),
+  has(entry, "weather") && [info.place, info.fetched],
+  (has(entry, "calendar") || has(entry, "waste")) && [info.calendars, new Date().getHours()],
+  (has(entry, "departures") || has(entry, "trains")) && Math.floor(Date.now() / 3e5)]);  // new departures every 5 minutes
 let drawing = false;
 async function drawPictures() {
   if (drawing) return;
@@ -321,9 +369,9 @@ async function drawPictures() {
     const key = keyOf(entry), old = shots[entry.id], portrait = doc.portrait;
     try {
       const data = await send("/preview", JSON.stringify({ slide: entry, kids: doc.kids, tests: doc.tests, portrait }));
-      shots[entry.id] = { key, portrait, png: "data:image/png;base64," + data.png, boxes: data.boxes, moves: data.moves, stop: entry.look?.stop?.id, directions: data.directions };
+      shots[entry.id] = { key, portrait, png: "data:image/png;base64," + data.png, boxes: data.boxes, moves: data.moves, directions: data.directions };
       // the directions can be new. Never replace the field that is in use: the next picture tries again.
-      if (entry.id === slide().id && $("directions") && !$("directions").contains(document.activeElement)) $("directions").innerHTML = directionList(slide());
+      if (entry.id === slide().id && $("directions") && !$("directions").contains(document.activeElement)) $("directions").innerHTML = directionList(board());
     } catch (error) {
       if (error.offline) { status(error.message, true); setTimeout(drawPictures, 5000); break; }
       shots[entry.id] = { ...old, key };  // refused: keep the last good picture, save() shows the reason
@@ -373,6 +421,10 @@ function toast(text, canUndo = false) {
 
 // position of a part: the server measured it, or a guess for a new one
 function boxOf(part) {
+  if (BLOCKS[part.kind]) {
+    const [left, top, width, height] = part[shape()];
+    return { x: left + width / 2, y: top + height / 2, width, height };
+  }
   const box = shotOf(slide().id)?.boxes?.[part.id], size = SIZES[part.size][1], [wide, high] = slideSize(), [x, y] = toScreen(part.x, part.y);
   const [width, height] = box ? box.slice(2) : part.kind === "symbol" ? [size * 1.25, size * 1.25]
     : [Math.min(wide - 24, part.text.length * size * 0.6 + 16), size * 1.25 + 6];
@@ -403,8 +455,41 @@ function addItem(part) {
   change(() => { slide().items.push(part); item = part.id; panel = ""; });
 }
 
+// keeps a block on the slide and above the line with the time
+function keep(box, key = shape()) {
+  for (const axis of [0, 1]) {
+    box[axis + 2] = Math.max(LEAST[axis], Math.min(ROOM[key][axis], box[axis + 2]));
+    box[axis] = Math.max(0, Math.min(ROOM[key][axis] - box[axis + 2], box[axis]));
+  }
+  return box;
+}
+const sized = (kind, size) => { const [width, height] = BLOCKS[kind].sizes[size]; return [Math.min(width, ROOM[shape()][0] - 2 * STEP), height]; };
+
+// the first free place from the top left for the first of these sizes that fits, or else the middle
+function spot(items, sizes, key) {
+  const [wide, high] = ROOM[key];
+  const others = items.filter(part => BLOCKS[part.kind]).map(part => part[key]);
+  sizes = sizes.map(([width, height]) => [Math.min(width, wide - 2 * STEP), height]);
+  for (const [width, height] of sizes) for (let y = STEP; y + height <= high; y += STEP) for (let x = STEP; x + width <= wide - STEP; x += STEP)
+    if (!others.some(([left, top, w, h]) => x < left + w + STEP && left < x + width + STEP && y < top + h + STEP && top < y + height + STEP))
+      return [x, y, width, height];
+  const [width, height] = sizes.at(-1);
+  return keep([snap((wide - width) / 2), snap((high - height) / 2), width, height], key);
+}
+
+function addBlock(kind, look, sizes) {
+  change(() => {
+    const { items } = slide(), part = { id: newId(), kind, land: spot(items, sizes, "land"), port: spot(items, sizes, "port"), look };
+    items.push(part);
+    item = part.id;
+    panel = "";
+  });
+}
+
 function pick(id) {
   selected = id;
+  forgetting = 0;
+  $("add").hidden = true;
   item = editing = typing = null;
   found = [];
   panel = "";
@@ -447,8 +532,8 @@ function bars() {
   const entry = slide(), place = doc.slides.indexOf(entry), free = entry.type === "free";
   $("bar").innerHTML = (entry.type === "tests" ? button("tab", "Edit tests", `data-value="list" ${pressed(tab === "list")}`)
       + button("tab", "Layout and spacing", `data-value="look" ${pressed(tab === "look")}`) : "")
-    + (free ? button("text", "+ Text") + button("symbols", "+ Symbol", pressed(panel === "symbols"))
-      + button("photo", entry.photo ? "New photo" : "+ Photo") : "")
+    + (free ? button("add", "+ Add block", `class="main" aria-expanded="${!$("add").hidden}"`) + button("text", "+ Text") + button("symbols", "+ Symbol", pressed(panel === "symbols"))
+      + button("photo", entry.photo ? "New photo" : "+ Photo") + button("grid", "Grid", pressed(grid)) : "")
     + button("undo", "Undo", off(!undoList.length));
   $("acts").innerHTML = button("earlier", "Move earlier", off(!place))
     + button("later", "Move later", off(place === doc.slides.length - 1))
@@ -469,15 +554,43 @@ function stage() {
       element = document.createElement("button");
       element.className = "item";
       element.dataset.id = part.id;
+      if (BLOCKS[part.kind]) element.innerHTML = "<i></i>";  // the dot that changes the size
       $("stage").append(element);
     }
     const [x, y, width, height] = tests ? shot.boxes[part.id] : [], box = tests ? { x, y, width, height } : boxOf(part);
-    element.classList.toggle("part", tests);
+    element.classList.toggle("part", tests || Boolean(BLOCKS[part.kind]));
     element.style.cssText = `left:${box.x / wide * 100}%;top:${box.y / high * 100}%;width:${box.width / wide * 100}%;height:${box.height / high * 100}%`;
     element.setAttribute("aria-pressed", part.id === item);
-    element.setAttribute("aria-label", `${tests ? partName(part.id) : `${part.kind === "text" ? "Text" : "Symbol"} ${part.text}`}. Drag, or use the arrow keys.`);
+    element.setAttribute("aria-label", `${tests ? partName(part.id) : BLOCKS[part.kind]?.name || `${part.kind === "text" ? "Text" : "Symbol"} ${part.text}`}. Drag, or use the arrow keys.${BLOCKS[part.kind] ? " Shift and arrow keys change the size." : ""}`);
   }
   for (const element of old) if (!parts.some(part => String(part.id) === element.dataset.id)) element.remove();
+  lines();
+  hint();
+}
+
+// The grid and the guide lines are only on this page, never in the picture for the device.
+function lines() {
+  const [width, height] = slideSize(), parts = slide().items || [], moving = drag?.moved && drag.part;
+  let squares = "", guides = "";
+  if (grid && slide().type === "free") {
+    for (let x = STEP; x < width; x += STEP) squares += `M${x} 0V${height}`;
+    for (let y = STEP; y < height; y += STEP) squares += `M0 ${y}H${width}`;
+  }
+  if (moving && BLOCKS[moving.kind]) for (const [axis, long] of [[0, height], [1, width]]) {
+    const edges = part => { const box = part[shape()]; return [box[axis], box[axis] + box[axis + 2]]; }, own = edges(moving);
+    for (const edge of new Set(parts.filter(part => part !== moving && BLOCKS[part.kind]).flatMap(edges)))
+      if (own.includes(edge)) guides += axis ? `M0 ${edge}H${long}` : `M${edge} 0V${long}`;
+  }
+  $("lines").setAttribute("viewBox", `0 0 ${width} ${height}`);
+  $("lines").innerHTML = `<path class="grid" d="${squares}"/><path class="guide" d="${guides}"/>`;
+}
+
+function hint() {
+  const parts = slide().items || [], boxes = parts.map(boxOf), block = BLOCKS[chosen()?.kind];
+  const hit = parts.some((part, a) => parts.some((other, b) => b > a && (BLOCKS[part.kind] || BLOCKS[other.kind])
+    && Math.abs(boxes[a].x - boxes[b].x) < (boxes[a].width + boxes[b].width) / 2 && Math.abs(boxes[a].y - boxes[b].y) < (boxes[a].height + boxes[b].height) / 2));
+  $("hint").textContent = hit ? "Two parts overlap. Move one, or make it smaller."
+    : block ? "Drag the block to move it, or the blue dot to change its size. It snaps to the grid." : "";
 }
 
 const choice = (name, options, current) => `<div class="bar">${options.map(([value, text]) =>
@@ -555,15 +668,19 @@ function layoutPanel(look) {
 function weatherPanel(look) {
   return `<h2>Weather</h2><div class="gap">${group("Style", choice("view", Object.entries(VIEWS), look.view))}${group("Show", Object.entries(FACTS).map(([name, text]) =>
       `<label class="pick"><input type="checkbox" data-fact="${name}" ${look.show.includes(name) ? "checked" : ""}>${text}</label>`).join(""))}</div>
-    <form data-form="city"><label>City<input name="city" maxlength="80" required value="${esc(info.city)}"></label><button class="main">Change city</button></form>
+    ${cityPanel()}`;
+}
+
+function cityPanel() {
+  return `<form data-form="city"><label>City<input name="city" maxlength="80" required value="${esc(info.city)}"></label><button class="main">Change city</button></form>
     <p class="soft">Forecast for ${esc(info.place)}.</p>
     <p class="soft"><a href="https://open-meteo.com/">Weather data by Open-Meteo.com</a> (<a href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a>).
     Location data based on <a href="https://www.geonames.org">GeoNames</a>.</p>`;
 }
 
 // every direction that the stop has now, and those that were changed before
-function directionsOf(entry) {
-  const own = entry.look.lines, shot = shots[entry.id], known = shot?.stop === entry.look.stop?.id ? shot?.directions || [] : [];
+function directionsOf(look) {
+  const own = look.lines, known = shots[slide().id]?.directions?.[look.stop?.id] || [];
   const all = own.map(line => [line.line, line.to]);
   for (const [line, to] of known) if (!own.some(other => other.line === line && other.to === to)) all.push([line, to]);
   return all.sort((a, b) => a[0].localeCompare(b[0], "de", { numeric: true }) || a[1].localeCompare(b[1], "de"))
@@ -572,21 +689,21 @@ function directionsOf(entry) {
 }
 
 function setLine(data, values) {
-  const lines = slide().look.lines, old = lines.find(other => other.line === data.line && other.to === data.to);
+  const { lines } = board(), old = lines.find(other => other.line === data.line && other.to === data.to);
   if (old) Object.assign(old, values);
   else lines.push({ line: data.line, to: data.to, text: "", show: true, side: 0, ...values });
 }
 
 const sidesOf = look => look.sides || SIDES;
 
-function directionList(entry) {
-  const names = directionsOf(entry);
-  if (!entry.look.stop) return "";
-  return `<h3>${esc(entry.look.stop.name)}</h3>` + (names.length ? `<p class="soft">Untick a direction to leave it out. Type your own text to replace the VVS text.</p>${names.map(name => {
+function directionList(look) {
+  if (!look?.stop) return "";
+  const names = directionsOf(look);
+  return `<h3>${esc(look.stop.name)}</h3>` + (names.length ? `<p class="soft">Untick a direction to leave it out. Type your own text to replace the VVS text.</p>${names.map(name => {
       const data = `data-line="${esc(name.line)}" data-to="${esc(name.to)}"`;
       return `<div class="gap"><label class="pick"><input type="checkbox" data-direction ${data} ${name.show ? "checked" : ""}>${esc(name.line)} ${esc(name.to)}</label>
       <input data-own ${data} maxlength="60" autocomplete="off" aria-label="Your text for ${esc(name.line)} ${esc(name.to)}" placeholder="${esc(name.to)}" value="${esc(name.text)}">
-      ${entry.look.split ? `<select data-side ${data} aria-label="Side of the track for ${esc(name.line)} ${esc(name.to)}">${sidesOf(entry.look).map((side, place) =>
+      ${look.split ? `<select data-side ${data} aria-label="Side of the track for ${esc(name.line)} ${esc(name.to)}">${sidesOf(look).map((side, place) =>
         `<option value="${place + 1}" ${(name.side || name.track) === place + 1 ? "selected" : ""}>${esc(side || `Side ${place + 1}`)}</option>`).join("")}</select>` : ""}</div>`; }).join("")}`
     : '<p class="soft">No U-Bahn directions yet. VVS may not have answered, or the stop has no U-Bahn now.</p>');
 }
@@ -598,14 +715,57 @@ function departuresPanel(entry) {
       ${look.split === "beside" && doc.portrait ? '<p class="soft">Side by side needs landscape. In portrait the sides stay one below the other.</p>' : ""}
       ${look.split ? sidesOf(look).map((side, place) => `<label>Heading ${place + 1}<input data-head="${place}" maxlength="40" autocomplete="off" value="${esc(side)}"></label>`).join("")
         + button("swap", "Swap the headings") + '<p class="soft">If a direction is on the wrong side, change it below.</p>' : ""}</div>
-    <form data-form="stop"><label>${look.stop ? "Change the stop" : "Find your stop"}<input name="name" maxlength="80" required autocomplete="off"></label><button class="main">Search</button></form>
-    ${found.map((stop, place) => `<div class="row"><button class="open" data-act="stop" data-value="${place}">${esc(stop.name)}</button></div>`).join("")}`
-    + `<div id="directions">${directionList(entry)}</div>`
-    + '<p class="soft">Departure times from <a href="https://www.vvs.de/">VVS</a>. Without a guarantee.</p>';
+    ${stopPanel(look)}`;
+}
+
+function stopPanel(look) {
+  return `<form data-form="stop"><label>${look.stop ? "Change the stop" : "Find your stop"}<input name="name" maxlength="80" required autocomplete="off"></label><button class="main">Search</button></form>
+    ${found.map((stop, place) => `<div class="row"><button class="open" data-act="stop" data-value="${place}">${esc(stop.name)}</button></div>`).join("")}
+    <div id="directions">${directionList(look)}</div>
+    <p class="soft">Departure times from <a href="https://www.vvs.de/">VVS</a>. Without a guarantee.</p>`;
+}
+
+function calendarPanel(kind, look) {
+  const own = info.calendars.filter(entry => entry.kind === kind), waste = kind === "waste";
+  const row = entry => `<div class="row">${waste ? `<span class="open">Dates until ${entry.last ? showDay(entry.last) + entry.last.slice(0, 4) : "unknown"}</span>`
+      : `<label class="pick"><input type="checkbox" data-off="${entry.id}" ${look.off.includes(entry.id) ? "" : "checked"}>${esc(entry.name)}</label>`}
+    ${button("forget", forgetting === entry.id ? "Tap again to remove" : "Remove", `class="bad" data-id="${entry.id}" aria-label="Remove ${esc(entry.name)}"`)}</div>
+    <p class="soft">${entry.failed ? `The link does not answer now. Last read ${entry.fetched}.` : entry.link ? `Last read ${entry.fetched}.` : `From a file, ${entry.fetched}.`}</p>`;
+  const bins = own.flatMap(entry => entry.bins);
+  return `<div class="gap">${own.map(row).join("")}</div>`
+    + (bins.length ? `<h3>Bins</h3>${bins.map(name => `<label class="pick"><input type="checkbox" data-off="${esc(name)}" ${look.off.includes(name) ? "" : "checked"}>${esc(name)}</label>`).join("")}` : "")
+    + `<details id="link-${kind}" ${own.length ? "" : "open"}><summary>${waste ? own.length ? "Replace the dates" : "Add the dates" : "Add a calendar"}</summary>
+      <form data-form="calendar" data-kind="${kind}">${waste ? "" : '<label>Name<input name="name" maxlength="30" required autocomplete="off"></label>'}
+      <label>Calendar link (iCal)<input name="url" type="url" maxlength="2000" autocomplete="off" placeholder="https://"></label>
+      <button class="main">Add the link</button></form>
+      <p class="soft">${waste ? 'Get the link or the file from the <a href="https://www.stuttgart.de/organigramm/leistungen/abfallkalender">city of Stuttgart</a>. It belongs to your address.'
+        : 'In Google Calendar on a computer: Settings, your calendar, Integrate calendar, <a href="https://support.google.com/calendar/answer/37648">Secret address in iCal format</a>.'}
+        Treat the link like a password. It stays on your server and this page never shows it again.</p>
+      ${button("file", "Use a file (.ics)", `data-value="${kind}"`)}<p class="soft">A file does not update itself.</p></details>`;
+}
+
+function blockPanel(part) {
+  const { look, kind } = part, { name, styles } = BLOCKS[kind], box = part[shape()];
+  const flag = (key, text) => `<label class="pick"><input type="checkbox" data-flag="${key}" ${look[key] ? "checked" : ""}>${text}</label>`;
+  const sizes = Object.values(TEXTS).map((text, number) => { const [width, height] = sized(kind, number);
+    return button("fit", text, `data-value="${number}" ${pressed(box[2] === width && box[3] === height)}`); }).join("");
+  return `<h2>${name}</h2><div class="gap">`
+    + (kind === "countdown" ? `<label>Event<input id="event" maxlength="40" autocomplete="off" placeholder="Vacation" value="${esc(look.event)}"></label>
+      <label>Date<input type="date" id="day" max="2099-12-31" value="${look.day}"></label>` : "")
+    + (Object.keys(styles).length > 1 ? group("Style", choice("style", Object.entries(styles), look.style)) : "")
+    + (kind === "tests" ? group("Kids", choice("kid", [["0", "All kids"], ...doc.kids.map(kid => [String(kid.id), esc(kid.name)])], look.kid)) : "")
+    + group("Size of the block", `<div class="bar">${sizes}</div>`)
+    + ("text" in look && !(kind === "waste" && look.style === "next") ? group("Size of the text", choice("text", Object.entries(TEXTS), look.text)) + flag("head", "Show a heading") : "")
+    + (kind === "date" ? flag("week", "Show the week number") : "")
+    + group("Border", choice("frame", Object.entries(FRAMES), look.frame || "none"))
+    + `<div class="bar">${button("twin", "Duplicate")}${button("removeItem", "Delete", 'class="bad"')}</div></div>`
+    + (kind === "trains" ? stopPanel(look) : kind === "calendar" || kind === "waste" ? calendarPanel(kind, look)
+      : kind === "weather" ? cityPanel() : kind === "tests" ? '<p class="soft">You add and change tests on the School tests slide.</p>' : "");
 }
 
 function freePanel(entry) {
   const part = chosen();
+  if (BLOCKS[part?.kind]) return blockPanel(part);
   let content = "";
   if (panel === "symbols") content += `<h2>Choose a symbol</h2><div class="syms">${Object.keys(SYMBOLS).map(symbolButton).join("")}</div>`;
   if (part) content += `<h2>${part.kind === "text" ? "Text" : "Symbol"}</h2><div class="gap">
@@ -614,8 +774,12 @@ function freePanel(entry) {
     <div class="bar">${button("center", "Center")}${button("removeItem", `Delete ${part.kind}`, 'class="bad"')}</div></div><p class="soft">Drag it on the slide to move it.</p>`;
   if (entry.photo) content += `<h2>Photo</h2><label>Crop position<input type="range" id="crop" min="0" max="100" value="${entry.crop}"></label>
     <p class="soft">Or drag the photo on the slide. The slide changes while you move it.</p>${button("removePhoto", "Remove photo")}`;
-  return content || (entry.items.length ? "<h2>Edit this slide</h2><p>Tap the text or symbol on the slide to change it.</p>"
-    : "<h2>Blank slide</h2><p>Add text, a symbol or a photo with the buttons above the slide.</p>");
+  if (part || panel) return content;
+  const label = each => BLOCKS[each.kind]?.name || `${each.kind === "text" ? "Text" : "Symbol"}: ${esc(each.text)}`;
+  return `<h2>${entry.items.length || entry.photo ? "Edit this slide" : "Blank slide"}</h2><div class="gap"><label>Name of this slide (optional)<input id="name" maxlength="40" autocomplete="off"
+      value="${esc(entry.name || "")}"></label></div>`
+    + (entry.items.length ? `<p>Tap a part to change it.</p>${entry.items.map(each => `<div class="row"><button class="open" data-act="choose" data-id="${each.id}">${label(each)}</button></div>`).join("")}`
+      : entry.photo ? "" : "<p>Add blocks, text, a symbol or a photo with the buttons above the slide.</p>") + content;
 }
 
 function side() {
@@ -659,7 +823,7 @@ function menu(show) {
     const there = type && doc.slides.some(other => other.type === type);
     return button(act, `${title}<small>${there ? "Already in your slides" : text}</small>`, off(there));
   };
-  $("menu").innerHTML = entry("newBlank", "Blank slide", "Add text, symbols or a photo")
+  $("menu").innerHTML = entry("newBlank", "Blank slide", "Arrange blocks, text, symbols or a photo")
     + entry("newPhotos", "Photos", "Choose one or several. Each gets a slide.")
     + entry("newWeather", "Weather", "Forecast for your city", "weather")
     + entry("newTests", "School tests", "List of upcoming tests", "tests")
@@ -695,7 +859,29 @@ $("files").onchange = async event => {
 
 // ---- what the buttons do
 
-const setLook = values => change(() => Object.assign(slide().look, values));
+const setLook = values => change(() => Object.assign(chosen()?.look || slide().look, values));
+function styleBlock(part, name, value) {
+  part.look[name] = name === "kid" ? Number(value) : value;
+  const size = name !== "style" ? undefined : part.kind === "waste" ? BLOCKS.waste.sizes[value === "list" ? 2 : 1]
+    : part.kind === "date" ? value === "sheet" ? [192, 192] : BLOCKS.date.sizes[1] : undefined;
+  if (size) for (const key of ["land", "port"]) { [part[key][2], part[key][3]] = size; part[key][2] = Math.min(size[0], ROOM[key][0] - 2 * STEP); keep(part[key], key); }
+}
+async function calendars(path, data, done) {
+  toast("Working on the calendar");
+  try {
+    Object.assign(info, await send(path, JSON.stringify(data)));
+    render();
+    toast(done);
+  } catch (error) {
+    toast(error.message);
+  }
+}
+$("dates").onchange = async event => {
+  const [file] = event.target.files, { kind } = event.target.dataset;
+  if (!file) return;
+  if (file.size > 900000) return toast("The file is too large.");
+  await calendars("/calendar", { kind, name: file.name.replace(/\.ics$/i, "").slice(0, 30).trim() || "Calendar", text: await file.text() }, "The file was added.");
+};
 const actions = {
   undo,
   pick: element => pick(Number(element.closest("li").dataset.id)),
@@ -716,11 +902,28 @@ const actions = {
     pick(doc.slides[Math.min(place, doc.slides.length - 1)].id);
     toast(kind === "tests" ? "Slide deleted. Your tests are kept." : "Slide deleted.", true);
   },
+  grid: () => { grid = !grid; bars(); stage(); },
+  add: () => {
+    $("add").hidden = !$("add").hidden;
+    $("add").innerHTML = Object.entries(BLOCKS).map(([kind, { name, help }]) => button("block", `${name}<small>${help}</small>`, `data-value="${kind}"`)).join("");
+    bars();
+  },
+  block: element => { const kind = element.dataset.value; $("add").hidden = true; addBlock(kind, { ...copy(BLOCKS[kind].look), frame: "none" }, [BLOCKS[kind].sizes[1], BLOCKS[kind].sizes[0]]); },
+  choose: element => { item = Number(element.dataset.id); render(); },
+  twin: () => { const part = chosen(); addBlock(part.kind, copy(part.look), [part[shape()].slice(2)]); },
+  fit: element => change(() => { const part = chosen(), box = part[shape()]; [box[2], box[3]] = sized(part.kind, Number(element.dataset.value)); keep(box); }),
+  forget: async element => {
+    const id = Number(element.dataset.id);
+    if (forgetting !== id) { forgetting = id; return side(); }  // no Undo: the server is the only one that knows the link
+    forgetting = 0;
+    await calendars("/forget", { id }, "Removed.");
+  },
+  file: element => { $("dates").dataset.kind = element.dataset.value; $("dates").value = ""; $("dates").click(); },
   size: element => change(() => chosen().size = element.dataset.value),
   center: () => change(() => chosen().x = 400),
   removeItem: () => { change(() => { slide().items = slide().items.filter(part => part.id !== item); item = null; }); toast("Deleted.", true); },
   tab: element => { tab = element.dataset.value; editing = null; bars(); side(); reveal(); },
-  look: element => setLook({ [element.dataset.name]: element.dataset.name === "side" ? element.dataset.value === "true" : element.dataset.value }),
+  look: element => chosen() ? change(() => styleBlock(chosen(), element.dataset.name, element.dataset.value)) : setLook({ [element.dataset.name]: element.dataset.name === "side" ? element.dataset.value === "true" : element.dataset.value }),
   shift: element => {
     const cols = [...slide().look.cols], place = cols.indexOf(element.dataset.value), other = place + Number(element.dataset.step);
     [cols[place], cols[other]] = [cols[other], cols[place]];
@@ -733,7 +936,10 @@ const actions = {
   removeKid: element => {
     const id = Number(element.dataset.id);
     change(() => { doc.kids = doc.kids.filter(kid => kid.id !== id); doc.tests = doc.tests.filter(test => test.kid !== id);
-      for (const entry of doc.slides) if (entry.type === "tests") for (const shape of Object.values(entry.look.moves)) delete shape[id]; });
+      for (const entry of doc.slides) {
+        if (entry.type === "tests") for (const places of Object.values(entry.look.moves)) delete places[id];
+        for (const part of entry.items || []) if (part.look?.kid === id) part.look.kid = 0;
+      } });
     toast("Kid and tests deleted.", true);
   },
   newBlank: () => insert([freeSlide(null)]),
@@ -743,7 +949,7 @@ const actions = {
   newDepartures: () => insert([{ id: newId(), type: "departures", hidden: false, look: copy(DEPARTURES_LOOK) }]),
   swap: () => setLook({ sides: [...sidesOf(slide().look)].reverse() }),
   stop: element => {
-    const { id, short } = found[Number(element.dataset.value)], old = slide().look;
+    const { id, short } = found[Number(element.dataset.value)], old = board();
     found = [];
     setLook({ stop: { id, name: short }, lines: old.stop?.id === id ? old.lines : [] });
   },
@@ -764,12 +970,17 @@ const forms = {
     if (!id) $("subject").focus();
   },
   kid: values => { if (values.name.trim()) change(() => doc.kids.push({ id: newId(), name: values.name.trim() })); },
+  calendar: async (values, form) => {
+    const { kind } = form.dataset;
+    if (!values.url.trim()) return toast("Enter the link first.");
+    await calendars("/calendar", { kind, name: values.name || "Waste", url: values.url }, "The calendar was added.");
+  },
   stop: async values => {
-    const on = slide().id;
+    const on = slide().id, block = item;
     toast("Searching for the stop");
     try {
       const data = await send("/stops", JSON.stringify({ name: values.name }));
-      if (slide().id !== on) return;
+      if (slide().id !== on || item !== block) return;
       found = data.stops;
       toast("");
       side();
@@ -781,7 +992,7 @@ const forms = {
     toast("Looking up the city");
     try {
       Object.assign(info, await send("/city", JSON.stringify({ city: values.city })));
-      for (const entry of doc.slides) if (entry.type === "weather") delete shots[entry.id];
+      for (const entry of doc.slides) if (has(entry, "weather")) delete shots[entry.id];
       render();
       toast(`The forecast is now for ${info.place}.`);
     } catch (error) {
@@ -793,6 +1004,7 @@ const forms = {
 document.addEventListener("click", event => {
   const element = event.target.closest("[data-act]");
   if (!event.target.closest("#new")) menu(false);
+  if (!event.target.closest("#add, [data-act=add]") && !$("add").hidden) { $("add").hidden = true; bars(); }
   if (element && !element.disabled && doc) actions[element.dataset.act](element);
 });
 document.addEventListener("submit", event => {
@@ -800,7 +1012,7 @@ document.addEventListener("submit", event => {
   forms[event.target.dataset.form](Object.fromEntries(new FormData(event.target)), event.target);
 });
 document.addEventListener("keydown", event => {
-  if (event.key === "Escape") menu(false);
+  if (event.key === "Escape") { menu(false); if (!$("add").hidden) actions.add(); }
   if ((event.ctrlKey || event.metaKey) && event.key === "z" && !/INPUT|TEXTAREA/.test(event.target.tagName)) { event.preventDefault(); undo(); }
 });
 $("new").onclick = () => { if (doc) menu($("menu").hidden); };
@@ -827,7 +1039,7 @@ for (const id of ["from", "to"]) $(id).onblur = event => {
 // typing and the crop slider: one Undo step each, and the panel stays as it is
 $("side").addEventListener("input", event => {
   const own = "own" in event.target.dataset, { head, move: key, axis } = event.target.dataset, field = key ? `move ${key} ${axis}` : head ? `head ${head}` : own ? `own ${event.target.dataset.line} ${event.target.dataset.to}` : event.target.id;
-  if (!own && !head && !key && field !== "title" && field !== "words" && field !== "crop") return;
+  if (!own && !head && !key && field !== "title" && !["words", "crop", "event", "name"].includes(field)) return;
   if (typing !== field + item) { remember(); typing = field + item; bars(); }
   if (key) setMove(key, moveOf(key).map((value, place) => place === Number(axis) ? Number(event.target.value) : value));
   else if (field === "title") slide().look.title = event.target.value;
@@ -837,6 +1049,8 @@ $("side").addEventListener("input", event => {
     $("side").querySelectorAll(`[data-side] option[value="${Number(head) + 1}"]`).forEach(option => option.textContent = event.target.value || `Side ${Number(head) + 1}`);
   }
   else if (field === "words") chosen().text = event.target.value;
+  else if (field === "event") chosen().look.event = event.target.value;
+  else if (field === "name") slide().name = event.target.value;
   else slide().crop = Number(event.target.value);
   changed();
   drawPictures();
@@ -845,7 +1059,14 @@ $("side").addEventListener("change", event => {
   typing = null;
   if (event.target.id === "title") return;
   if ("move" in event.target.dataset) { event.target.value = moveOf(event.target.dataset.move)[event.target.dataset.axis]; return; }
-  const { column, fact } = event.target.dataset, look = slide().look;
+  const { column, fact, flag, off: left } = event.target.dataset, look = chosen()?.look || slide().look;
+  if (event.target.id === "name") return strip();
+  if (event.target.id === "day") return setLook({ day: event.target.value });
+  if (flag) setLook({ [flag]: event.target.checked });
+  if (left) {
+    const value = chosen().kind === "calendar" ? Number(left) : left;
+    setLook({ off: event.target.checked ? look.off.filter(other => other !== value) : [...look.off, value] });
+  }
   if ("direction" in event.target.dataset) change(() => setLine(event.target.dataset, { show: event.target.checked }));
   if ("side" in event.target.dataset) change(() => setLine(event.target.dataset, { side: Number(event.target.value) }));
   if (column) setLook({ cols: !event.target.checked ? look.cols.filter(name => name !== column) : column === "kid" ? [column, ...look.cols] : [...look.cols, column] });
@@ -865,9 +1086,11 @@ $("stage").addEventListener("pointerdown", event => {
     drag = { key, from: moveOf(key), middle: (width - box[2]) / 2 - (box[0] - box[2] / 2), x: event.clientX, y: event.clientY, scale };
   } else if (element) {
     const part = slide().items.find(other => other.id === Number(element.dataset.id)), box = boxOf(part);
-    if (item !== part.id) { item = part.id; panel = ""; bars(); side(); stage(); }
+    const first = item !== part.id;
+    if (first) { item = part.id; panel = ""; found = []; bars(); side(); stage(); }
+    if (first && BLOCKS[part.kind] && event.pointerType === "touch") return;  // the first touch can also scroll the page
     element.focus({ preventScroll: true });
-    drag = { part, x: event.clientX, y: event.clientY, startX: box.x, startY: box.y, scale };
+    drag = { part, box: BLOCKS[part.kind] && [...part[shape()]], size: event.target.tagName === "I", x: event.clientX, y: event.clientY, startX: box.x, startY: box.y, scale };
   } else {
     if (item) { item = null; side(); stage(); }
     const size = photos[slide().photo];
@@ -891,10 +1114,17 @@ $("stage").addEventListener("pointermove", event => {
     const near = (value, ...marks) => marks.find(mark => Math.abs(value - mark) < 8) ?? value;
     setMove(drag.key, [near(drag.from[0] + right, 0, ...(drag.key === "title" ? [drag.from[0] + drag.middle] : [])), near(drag.from[1] + down, 0)]);
     fillMoves();
-  } else if (drag.part) {
-    Object.assign(drag.part, toStored(drag.startX + right, drag.startY + down));
-    const box = boxOf(drag.part), middle = slideSize()[0] / 2;
-    Object.assign(drag.part, toStored(Math.abs(box.x - middle) < 10 ? middle : box.x, box.y));
+  } else if (drag.box) {
+    const box = [...drag.box], at = drag.size ? 2 : 0;
+    box[at] = snap(box[at] + right);
+    box[at + 1] = snap(box[at + 1] + down);
+    // a block that grows stops at the edge and does not move
+    if (drag.size) for (const axis of [0, 1]) box[axis + 2] = Math.min(box[axis + 2], ROOM[shape()][axis] - box[axis]);
+    drag.part[shape()] = keep(box);
+  } else if (drag.part) {  // the middle of a text or symbol snaps to the grid
+    Object.assign(drag.part, toStored(snap(drag.startX + right), snap(drag.startY + down)));
+    const box = boxOf(drag.part);
+    Object.assign(drag.part, toStored(box.x, box.y));
   } else if (drag.spare > 1) {
     slide().crop = Math.round(Math.max(0, Math.min(100, drag.crop - (drag.wide ? right : down) / drag.spare * 100)));
     if ($("crop")) $("crop").value = slide().crop;
@@ -905,7 +1135,7 @@ $("stage").addEventListener("pointermove", event => {
 for (const name of ["pointerup", "pointercancel"]) $("stage").addEventListener(name, () => {
   const moved = drag?.moved;
   drag = null;
-  if (moved) { changed(); bars(); }
+  if (moved) { changed(); bars(); side(); stage(); }
 });
 $("stage").addEventListener("keydown", event => {
   const element = event.target.closest(".item"), step = { ArrowLeft: [-10, 0], ArrowRight: [10, 0], ArrowUp: [0, -10], ArrowDown: [0, 10] }[event.key];
@@ -921,6 +1151,12 @@ $("stage").addEventListener("keydown", event => {
   if (!step) return;
   event.preventDefault();
   const part = chosen(), box = boxOf(part);
+  if (BLOCKS[part.kind]) return change(() => {
+    const place = part[shape()], at = event.shiftKey ? 2 : 0;
+    for (const axis of [0, 1]) place[at + axis] = snap(place[at + axis] + Math.sign(step[axis]) * STEP);
+    if (at) for (const axis of [0, 1]) place[axis + 2] = Math.min(place[axis + 2], ROOM[shape()][axis] - place[axis]);
+    keep(place);
+  });
   change(() => {
     Object.assign(part, toStored(box.x + step[0], box.y + step[1]));
     const inside = boxOf(part);
