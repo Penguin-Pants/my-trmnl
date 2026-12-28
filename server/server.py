@@ -16,7 +16,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlsplit
 from urllib.request import Request, urlopen
 
-from PIL import Image, ImageDraw, ImageFont, ImageOps
+from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
 
 import ical
 
@@ -24,6 +24,7 @@ PORT = 8080
 DB_PATH = os.environ.get("DB_PATH", "/data/trmnl.db")
 PAGE = Path(__file__).with_name("page.html").read_bytes()
 SHOPPING_PAGE = Path(__file__).with_name("shopping.html").read_bytes()
+GALLERY = Path(__file__).with_name("gallery")  # the artworks and mountains, with their names in gallery.json
 DEFAULTS = {"message": "Write a message on the web page.", "size": "medium", "minutes": "60",
             "quiet": "0", "quiet_from": "23:00", "quiet_to": "06:00",  # no updates between these times
             "portrait": "0",
@@ -65,7 +66,7 @@ GERMAN = {  # every text that the server draws, except the ones that a person ty
     "Waste collection": "Müllabfuhr", "No dates left": "Keine Termine mehr", "Add the waste dates": "Mülltermine hinzufügen",
     "Family calendar": "Familienkalender", "Nothing planned": "Nichts geplant", "Choose a calendar": "Kalender wählen",
     "Add a calendar": "Kalender hinzufügen", "Shopping": "Einkaufen", "Nothing to buy": "Nichts zu kaufen",
-    "No Bitcoin price": "Kein Bitcoin-Kurs"}
+    "No Bitcoin price": "Kein Bitcoin-Kurs", "Picture not found": "Bild nicht gefunden"}
 COLUMNS = {"date": "Date", "days": "Days left", "subject": "Subject", "note": "Note", "kid": "Kid"}
 KID_GAPS = {"None": 0, "Small": 12, "Medium": 24, "Large": 48}
 NAME_HEIGHT = 38  # name of a kid
@@ -81,6 +82,8 @@ KID_WIDTH = 240  # a table that is moved to the right gets narrower, but not mor
 WEATHER_VIEWS = ("full", "hours", "simple")
 WEATHER_FACTS = ("feels", "rain", "wind", "sun")
 WEATHER_LOOK = {"view": "full", "show": list(WEATHER_FACTS), "lang": "en"}
+ART_LOOK = {"size": "whole", "name": True, "lang": "en"}
+MOUNTAIN_LOOK = {"name": True, "lang": "en"}
 DEPARTURE_VIEWS = ("rows", "list", "badges")
 DEPARTURE_SPLITS = ("", "below", "beside")
 DEPARTURES_LOOK = {"view": "rows", "stop": None, "lines": [], "clock": False, "split": "", "lang": "en",
@@ -380,7 +383,7 @@ def check_moves(moves):
 
 
 def check_slide(data, photos, screen):
-    kind = one_of(data["type"], ("free", "weather", "tests", "departures"))
+    kind = one_of(data["type"], ("free", "weather", "tests", "departures", "art", "mountain"))
     slide = {"id": whole(data["id"], 1, MAX_ID), "type": kind, "hidden": data["hidden"] is True}
     if kind == "free":
         photo = data["photo"]
@@ -400,6 +403,10 @@ def check_slide(data, photos, screen):
         look = WEATHER_LOOK | look
         return slide | {"look": {"view": one_of(look["view"], WEATHER_VIEWS),
                                  "show": some_of(look["show"], WEATHER_FACTS), "lang": one_of(look["lang"], LANGUAGES)}}
+    if kind in ("art", "mountain"):
+        look = (ART_LOOK if kind == "art" else MOUNTAIN_LOOK) | look
+        size = {"size": one_of(look["size"], ("whole", "fill"))} if kind == "art" else {}
+        return slide | {"look": size | {"name": look["name"] is True, "lang": one_of(look["lang"], LANGUAGES)}}
     look = TESTS_LOOK | look  # a slide from before the title has no "title" and "moves"
     columns = some_of(look["cols"], COLUMNS)
     if not columns:
@@ -450,8 +457,8 @@ def check_slides(data, photos, screen):
     if sum("night" in slide for slide in slides) > 1:
         raise Refused("Only one slide can be the good night screen.")
     kinds = [slide["type"] for slide in slides]
-    if kinds.count("weather") > 1 or kinds.count("tests") > 1:
-        raise Refused("Weather and school tests can each be on one slide only.")
+    if any(kinds.count(kind) > 1 for kind in ("weather", "tests", "art", "mountain")):
+        raise Refused("Weather, school tests, daily art and mountain lines can each be on one slide only.")
     return slides
 
 
@@ -1049,12 +1056,12 @@ def condition(code):
     return WEATHER_CODES.get(code, "Unknown")
 
 
-def fitted(text, size, width):
+def fitted(text, size, width, bold=False):
     """The largest font up to "size" that keeps the text inside "width"."""
-    font = load_font(size)
+    font = load_font(size, bold)
     while size > 12 and font.getlength(text, mode="1") > width:
         size -= 2
-        font = load_font(size)
+        font = load_font(size, bold)
     return font
 
 
@@ -1704,10 +1711,10 @@ def item_box(item, screen):
     return x, y, width, height
 
 
-def say(draw, x, y, text, size, width, anchor="lm", fill=0, same_size=False):
+def say(draw, x, y, text, size, width, anchor="lm", fill=0, same_size=False, bold=False):
     """One line of text that gets smaller, or is only cut, to fit the width."""
     size, width = max(12, round(size)), max(1, width)
-    font = load_font(size) if same_size else fitted(text, size, width)
+    font = load_font(size, bold) if same_size else fitted(text, size, width, bold)
     draw.text((x, y), shortened(text, font, width), font=font, fill=fill, anchor=anchor)
 
 
@@ -2025,6 +2032,71 @@ def draw_free(image, draw, slide, kids, tests):
             draw.text((x, y + down), line, font=font, fill=0, anchor="mm")
 
 
+def todays_picture(kind, shape, lang):
+    """The picture of today with its two lines of text. After the last one comes the first one again."""
+    entries = json.loads((GALLERY / "gallery.json").read_text(encoding="utf-8"))[kind]
+    entries = entries[shape] if kind == "art" else entries
+    number = date.today().toordinal() % len(entries)
+    with Image.open(next(GALLERY.glob(f"{kind}-{shape}-{number:02}.*"))) as stored:
+        return stored.convert("L"), entries[number][lang]
+
+
+def draw_gallery(image, draw, kind, look):
+    try:
+        picture, (title, line) = todays_picture(kind, "tall" if image.height > image.width else "wide", look["lang"])
+    except (OSError, ValueError, LookupError, StopIteration, SyntaxError):  # a lost or broken file must not stop the device
+        say(draw, image.width / 2, image.height / 2, language(look)("Picture not found"), 26, image.width - 40, "mm")
+        return
+    (draw_art if kind == "art" else draw_mountain)(image, draw, picture, title, line, look)
+
+
+def draw_art(image, draw, picture, title, line, look):
+    width, height = image.size
+    fill = look["size"] == "fill"
+    if fill:
+        picture = ImageOps.fit(picture, image.size, Image.Resampling.LANCZOS)
+    else:
+        picture = ImageOps.contain(picture, (width - 24, height - (80 if look["name"] else 32)), Image.Resampling.LANCZOS)
+    dots = picture.filter(ImageFilter.UnsharpMask(1, 90, 0)).convert("1")  # dithered
+    if fill:
+        image.paste(dots)
+        if look["name"]:
+            room = width - 100  # the battery is bottom right
+            wide = max(width_of(title, fitted(title, 18, room, bold=True)), width_of(line, fitted(line, 14, room)))
+            draw.rectangle((0, height - 66, min(wide, room) + 20, height), fill=1)
+            say(draw, 8, height - 53, title, 18, room, bold=True)
+            say(draw, 8, height - 31, line, 14, room)
+        return
+    left = (width - dots.width) // 2
+    top = max(8, (height - (68 if look["name"] else 20) - dots.height) // 2)
+    image.paste(dots, (left, top))
+    draw.rectangle((left - 1, top - 1, left + dots.width, top + dots.height), outline=0)
+    if look["name"]:
+        say(draw, width / 2, top + dots.height + 17, title, 20, width - 24, "mm", bold=True)
+        say(draw, width / 2, top + dots.height + 41, line, 15, width - 24, "mm")
+
+
+def draw_mountain(image, draw, heights, title, line, look):
+    """One line for each row of heights, the farthest first. Every line hides what is behind it."""
+    width, height = image.size
+    tallest = 190 if width > height else 240  # dots, for the highest point
+    top, bottom = 34, height - (98 if look["name"] else 24)
+    points, rows = heights.size
+    dots = heights.tobytes()
+    rows = [[tallest * value / 255 for value in dots[row * points:(row + 1) * points]] for row in range(rows)]
+    step = 0
+    for _ in range(4):  # the lines fill the room when the highest of them touches the top
+        first = top + max(max(row) - number * step for number, row in enumerate(rows))
+        step = (bottom - first) / (len(rows) - 1)
+    for number, row in enumerate(rows):
+        ridge = [(x * width / (points - 1), first + number * step - up) for x, up in enumerate(row)]
+        draw.polygon([*ridge, (width, height), (0, height)], fill=1)
+        draw.line(ridge, fill=0, width=2)
+    if look["name"]:
+        say(draw, 24, height - 66, title, 30, width - 48, bold=True)
+        say(draw, 24, height - 36, line, 18, width - 48)
+
+
 def battery_percent(volts):
     """The charge that belongs to this voltage, on straight lines between the points of the curve."""
     if volts <= BATTERY_CURVE[0][0]:
@@ -2063,6 +2135,8 @@ def render(slide, kids, tests, portrait=False):
         draw_tests(draw, kids, tests, slide["look"], screen)
     elif slide["type"] == "departures":
         draw_departures(draw, slide["look"], screen)
+    elif slide["type"] in ("art", "mountain"):
+        draw_gallery(image, draw, slide["type"], slide["look"])
     else:
         draw_free(image, draw, slide, kids, tests)
 

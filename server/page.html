@@ -198,6 +198,7 @@ const FACTS = { feels: "Feels like", rain: "Chance of rain", wind: "Wind", sun: 
 const TESTS_LOOK = { style: "list", gap: "Medium", rows: "Normal", side: false, cols: ["date", "days", "subject", "note"],
   title: "", moves: { landscape: {}, portrait: {} } };
 const WEATHER_LOOK = { view: "full", show: Object.keys(FACTS), lang: "en" };
+const ART_LOOK = { size: "whole", name: true, lang: "en" }, MOUNTAIN_LOOK = { name: true, lang: "en" };
 const BOARDS = { rows: "One row per direction", list: "One list by time", badges: "Badges with minutes" };
 const SPLITS = { "": "All together", below: "One below the other", beside: "Side by side" };
 const SIDES = ["Towards Hauptbahnhof", "Away from Hauptbahnhof"];
@@ -264,6 +265,7 @@ const visible = entry => !entry.hidden && !entry.night && !(entry.type === "test
 const lastVisible = entry => !entry.hidden && !entry.night && doc.slides.filter(other => !other.hidden && !other.night).length < 2;
 const asleep = entry => entry.night && !entry.hidden && doc.quiet.on;  // the device shows it in the sleep period
 const nameOf = entry => entry.type === "tests" ? "School tests" : entry.type === "weather" ? "Weather"
+  : entry.type === "art" ? "Daily art" : entry.type === "mountain" ? "Mountain lines"
   : entry.type === "departures" ? entry.look.stop?.name || "U-Bahn"
   : entry.name?.trim() || (entry.night && "Good night") || (entry.photo ? "Photo" : entry.items.find(part => part.kind === "text" && part.text.trim())?.text
     || entry.items.filter(part => BLOCKS[part.kind]).map(part => BLOCKS[part.kind].name).join(", ") || (entry.items.length ? "Symbols" : "Blank"));
@@ -363,7 +365,7 @@ function replace(data) {
 // and while you drag or type only the newest state is drawn.
 const counts = entry => entry.look?.view === "badges" || entry.items?.some(part => part.look?.style === "badges");
 const keyOf = entry => JSON.stringify([doc.portrait, entry.type, entry.photo, entry.crop, entry.items, entry.look,
-  has(entry, "tests") && [doc.kids, doc.tests], entry.items?.length && inDays(0), entry.type === "tests" && inDays(0),
+  has(entry, "tests") && [doc.kids, doc.tests], entry.items?.length && inDays(0), ["tests", "art", "mountain"].includes(entry.type) && inDays(0),
   has(entry, "weather") && [info.place, info.fetched],
   (has(entry, "calendar") || has(entry, "waste")) && [info.calendars, new Date().getHours()],
   has(entry, "shopping") && info.shopping,
@@ -683,6 +685,28 @@ function weatherPanel(look) {
     ${cityPanel()}`;
 }
 
+const nameChoice = (look, text) => `<label class="pick"><input type="checkbox" data-flag="name" ${look.name ? "checked" : ""}>${text}</label>`;
+
+function artPanel(look) {
+  return `<h2>Daily art</h2><div class="gap">${group("Size", choice("size", [["whole", "Whole picture"], ["fill", "Fill the screen, edges cut off"]], look.size))}
+      ${nameChoice(look, "Show the title and the artist")}${languageChoice(look)}</div>
+    <p class="soft">A new picture every day. After 60 days they start again. Portrait has its own 60 upright pictures.</p>
+    <p class="soft">Pictures from <a href="https://www.si.edu/openaccess">Smithsonian Open Access</a> (CC0), changed to black and white.</p>`;
+}
+
+function mountainPanel(look) {
+  return `<h2>Mountain lines</h2><div class="gap">${nameChoice(look, "Show the name and the height")}${languageChoice(look)}</div>
+    <p class="soft">A new mountain every day. After 40 days they start again.</p>
+    <details id="heights"><summary>Sources of the heights</summary><p class="soft"><a href="https://registry.opendata.aws/terrain-tiles/">Terrain Tiles</a>, changed to lines.
+      Austria terrain data © offene Daten Österreichs – Digitales Geländemodell (DGM) Österreich (<a href="https://creativecommons.org/licenses/by/3.0/at/">CC BY 3.0 AT</a>).
+      Europe terrain data produced using Copernicus data and information funded by the European Union - EU-DEM layers.
+      Global ETOPO1 terrain data U.S. National Oceanic and Atmospheric Administration.
+      New Zealand terrain data Copyright 2011 Crown copyright (c) Land Information New Zealand and the New Zealand Government (All rights reserved) (<a href="https://creativecommons.org/licenses/by/3.0/nz/">CC BY 3.0 NZ</a>).
+      Norway terrain data © Kartverket (<a href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a>).
+      United Kingdom terrain data © Environment Agency copyright and/or database right 2015. All rights reserved.
+      United States 3DEP (formerly NED) and global GMTED2010 and SRTM terrain data courtesy of the U.S. Geological Survey.</p></details>`;
+}
+
 function cityPanel() {
   return `<form data-form="city"><label>City<input name="city" maxlength="80" required value="${esc(info.city)}"></label><button class="main">Change city</button></form>
     <p class="soft">Forecast for ${esc(info.place)}.</p>
@@ -812,6 +836,7 @@ function side() {
   const entry = slide(), open = [...$("side").querySelectorAll("details[open]")].map(element => element.id);
   $("side").innerHTML = entry.type === "weather" ? weatherPanel(entry.look)
     : entry.type === "departures" ? departuresPanel(entry)
+    : entry.type === "art" ? artPanel(entry.look) : entry.type === "mountain" ? mountainPanel(entry.look)
     : entry.type === "free" ? freePanel(entry) : tab === "look" ? layoutPanel(entry.look) : testsPanel();
   for (const id of open) if ($(id)) $(id).open = true;
 }
@@ -854,6 +879,8 @@ function menu(show) {
     + entry("newPhotos", "Photos", "Choose one or several. Each gets a slide.")
     + entry("newWeather", "Weather", "Forecast for your city", "weather")
     + entry("newTests", "School tests", "List of upcoming tests", "tests")
+    + entry("newArt", "Daily art", "A classic artwork, a new one every day", "art")
+    + entry("newMountain", "Mountain lines", "A famous mountain, a new one every day", "mountain")
     + entry("newDepartures", "U-Bahn departures", "Next trains from your stop in Stuttgart");
 }
 
@@ -982,6 +1009,8 @@ const actions = {
   newPhotos: () => choosePhotos("new"),
   newWeather: () => insert([{ id: newId(), type: "weather", hidden: false, look: copy(WEATHER_LOOK) }]),
   newTests: () => insert([{ id: newId(), type: "tests", hidden: false, look: copy(TESTS_LOOK) }]),
+  newArt: () => insert([{ id: newId(), type: "art", hidden: false, look: copy(ART_LOOK) }]),
+  newMountain: () => insert([{ id: newId(), type: "mountain", hidden: false, look: copy(MOUNTAIN_LOOK) }]),
   newDepartures: () => insert([{ id: newId(), type: "departures", hidden: false, look: copy(DEPARTURES_LOOK) }]),
   swap: () => setLook({ sides: [...sidesOf(slide().look)].reverse() }),
   stop: element => {

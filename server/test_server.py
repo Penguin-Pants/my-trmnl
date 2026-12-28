@@ -142,6 +142,12 @@ class ServerTest(unittest.TestCase):
     def weather_slide(self, number=9, hidden=False, **look):
         return {"id": number, "type": "weather", "hidden": hidden, "look": WEATHER_LOOK | look}
 
+    def art_slide(self, number=5, hidden=False, **look):
+        return {"id": number, "type": "art", "hidden": hidden, "look": {"size": "whole", "name": True, "lang": "en"} | look}
+
+    def mountain_slide(self, number=6, hidden=False, **look):
+        return {"id": number, "type": "mountain", "hidden": hidden, "look": {"name": True, "lang": "en"} | look}
+
     def departures_slide(self, number=7, hidden=False, **look):
         return {"id": number, "type": "departures", "hidden": hidden, "look": DEPARTURES_LOOK | {"stop": STOP} | look}
 
@@ -151,8 +157,8 @@ class ServerTest(unittest.TestCase):
                   "date": (date.today() + timedelta(number)).isoformat()} | changes for number in range(count)]
         return {"kids": names, "tests": tests}
 
-    def draw(self, slide, kids=(), tests=()):
-        return server.render(slide, list(kids), list(tests))
+    def draw(self, slide, kids=(), tests=(), portrait=False):
+        return server.render(slide, list(kids), list(tests), portrait)
 
     def old_database(self, pictures=0, **settings):
         """A database of the page before slides."""
@@ -219,7 +225,8 @@ class ServerTest(unittest.TestCase):
     def test_image_and_preview_are_the_same_picture(self):
         photo = self.upload(picture_bytes(color=(120, 120, 120)))["photo"]
         server.refresh_weather()
-        slides = [self.text_slide(1), self.photo_slide(2, photo), self.weather_slide(), self.school_slide()]
+        slides = [self.text_slide(1), self.photo_slide(2, photo), self.weather_slide(), self.school_slide(),
+                  self.art_slide(), self.mountain_slide()]
         self.save(slides=slides, **self.school_data(3))
         server.refresh_weather()
         for slide in slides[1:] + slides[:1]:
@@ -262,7 +269,7 @@ class ServerTest(unittest.TestCase):
             image = server.render(slide, [], [], portrait)
             box = (image.width - 70, image.height - 19, image.width, image.height)
             return image.crop(box).convert("L").histogram()[0]  # number of black dots
-        for slide in (self.text_slide(1), self.weather_slide(), self.school_slide()):
+        for slide in (self.text_slide(1), self.weather_slide(), self.school_slide(), self.art_slide(), self.mountain_slide()):
             for portrait in (False, True):
                 dots = {}
                 for volts in ("", "3.3", "3.6", "4.2"):
@@ -1005,11 +1012,9 @@ class ServerTest(unittest.TestCase):
                                                          ("U92", "Messe", 2), ("U92", "Westbad", 1)])
 
         def order(portrait=False, **look):
-            texts, slide = [], self.departures_slide(sides=["Rein", "Raus"], **look)
-            with unittest.mock.patch.object(server, "render", lambda slide, kids, tests: render(slide, kids, tests, portrait)):
-                texts = self.words(slide)
+            slide = self.departures_slide(sides=["Rein", "Raus"], **look)
+            texts = self.words(slide, portrait=portrait)
             return [text for text in texts if text in ("Rein", "Raus", "Messe", "Nordstadt", "Westbad", "Kurzweg", "No departures")]
-        render = server.render
         own = [{"line": "U91", "to": "Kurzweg", "text": "", "show": True, "side": 1}]
         for view in ("rows", "list"):  # badges show no direction
             for portrait in (False, True):
@@ -1230,6 +1235,113 @@ class ServerTest(unittest.TestCase):
         self.assertIn("Week ", " ".join(self.words(self.block_slide(old))))
         self.save(slides=[self.block_slide(old)])
         self.assertEqual(server.document()["slides"][0]["items"][0]["look"]["lang"], "en")
+
+    # ---- daily art and mountain lines
+
+    def on_day(self, day):
+        """Draw as if today is this day."""
+        fake = unittest.mock.patch.object(server, "date", unittest.mock.Mock(wraps=date, today=lambda: day))
+        fake.start()
+        self.addCleanup(fake.stop)
+
+    def test_gallery_is_complete(self):
+        entries = json.loads((server.GALLERY / "gallery.json").read_text(encoding="utf-8"))
+        lists = {"art-wide": entries["art"]["wide"], "art-tall": entries["art"]["tall"],
+                 "mountain-wide": entries["mountain"], "mountain-tall": entries["mountain"]}
+        self.assertEqual([len(own) for own in lists.values()], [60, 60, 40, 40])
+        expected = {"gallery.json", "SOURCES.md"}
+        for name, own in lists.items():
+            self.assertEqual(len({entry["en"][0] for entry in own}), len(own), "a title is there twice")
+            for number, entry in enumerate(own):
+                self.assertTrue(all(len(entry[lang]) == 2 and all(entry[lang]) for lang in server.LANGUAGES), entry)
+                file = f"{name}-{number:02}.{'webp' if name.startswith('art') else 'png'}"
+                expected.add(file)
+                with Image.open(server.GALLERY / file) as picture:
+                    picture.load()
+                    if name.startswith("mountain"):
+                        self.assertEqual(picture.size, (401, 30) if name.endswith("wide") else (241, 46))
+                        self.assertEqual(picture.convert("L").getextrema(), (0, 255), file)
+                    else:  # it covers the screen, so it never gets blurred
+                        width, height = server.LANDSCAPE if name.endswith("wide") else server.PORTRAIT
+                        self.assertTrue(picture.width >= width and picture.height >= height, (file, picture.size))
+        self.assertEqual({file.name for file in server.GALLERY.iterdir()}, expected)
+        self.assertIn("COPY gallery ./gallery", (server.GALLERY.parent / "Dockerfile").read_text())
+
+    def test_gallery_shows_the_next_picture_every_day(self):
+        for slide, days, portrait in ((self.art_slide(), 60, False), (self.art_slide(), 60, True), (self.mountain_slide(), 40, False)):
+            def picture(away):
+                self.on_day(date(2026, 12, 31) + timedelta(away))
+                return server.render(slide, [], [], portrait).crop((0, 0, 480, 440)).tobytes()
+            first = picture(0)
+            self.assertEqual(picture(0), first)
+            self.assertNotEqual(picture(1), first)
+            self.assertNotEqual(picture(days - 1), first)
+            self.assertEqual(picture(days), first)
+
+    def test_gallery_names_fit_in_both_languages(self):
+        entries = json.loads((server.GALLERY / "gallery.json").read_text(encoding="utf-8"))
+        for number in range(60):
+            self.on_day(date.fromordinal(60 * 40 * 300 + number))  # number 0 of all lists, and then the next ones
+            for portrait, shape in ((False, "wide"), (True, "tall")):
+                for lang in server.LANGUAGES:
+                    for slide, own in ((self.art_slide(lang=lang), entries["art"][shape]), (self.art_slide(lang=lang, size="fill"), entries["art"][shape]),
+                                       (self.mountain_slide(lang=lang), entries["mountain"])):
+                        words = self.words(slide, portrait=portrait)
+                        self.assertEqual(words[:2], own[number % len(own)][lang])  # not cut
+                        self.assertTrue(words[2].startswith("Stand " if lang == "de" else "Updated "))
+
+    def test_gallery_without_names(self):
+        for slide in (self.art_slide(name=False), self.art_slide(name=False, size="fill"), self.mountain_slide(name=False)):
+            self.assertEqual(len(self.words(slide)), 1)  # only the "Updated" line
+
+    def test_art_is_whole_or_fills_the_screen(self):
+        self.on_day(date(2027, 1, 1))
+        for portrait in (False, True):
+            pictures = {size: server.render(self.art_slide(size=size), [], [], portrait).convert("L") for size in ("whole", "fill")}
+            width, height = pictures["fill"].size
+            edges = [(0, 0, width, 6), (0, 0, 10, height - 70), (width - 10, 0, width, height - 70)]
+            self.assertEqual([pictures["whole"].crop(edge).getextrema() for edge in edges], [(255, 255)] * 3)
+            self.assertEqual([pictures["fill"].crop(edge).getextrema() for edge in edges], [(0, 255)] * 3)
+
+    def test_mountain_touches_the_top_line_and_ends_above_the_name(self):
+        for number in range(40):
+            self.on_day(date.fromordinal(60 * 40 * 300 + number))
+            for portrait in (False, True):
+                image = server.render(self.mountain_slide(name=False), [], [], portrait)
+                black = image.convert("L").point(lambda value: 255 - value)
+                left, top, right, bottom = black.crop((0, 0, image.width, image.height - 20)).getbbox()
+                self.assertTrue(left == 0 and right == image.width and 31 <= top <= 36, (number, portrait, left, top, right))
+                named = server.render(self.mountain_slide(), [], [], portrait).convert("L")
+                gap = named.crop((0, image.height - 94, image.width, image.height - 82))
+                self.assertEqual(gap.getextrema(), (255, 255), (number, portrait))
+
+    def test_lost_or_broken_gallery_does_not_stop_the_device(self):
+        with tempfile.TemporaryDirectory() as folder:
+            gallery = Path(folder)
+            names = (server.GALLERY / "gallery.json").read_bytes()
+            self.save(slides=[self.art_slide(), self.mountain_slide()])
+            for lost in ({}, {"gallery.json": b"{"}, {"gallery.json": b"{}"}, {"gallery.json": names},
+                         {"gallery.json": names} | {f"{kind}-wide-{number:02}.png": bad for kind in ("art", "mountain") for number in range(60)
+                                                    for bad in [b"no picture" if number % 2 else (server.GALLERY / "mountain-wide-00.png").read_bytes()[:500]]}):
+                for name, content in lost.items():
+                    (gallery / name).write_bytes(content)
+                for day in (date(2027, 1, 1), date(2027, 1, 2)):
+                    self.on_day(day)
+                    with unittest.mock.patch.object(server, "GALLERY", gallery):
+                        for slide in (self.art_slide(), self.mountain_slide()):
+                            self.assertEqual(self.words(slide)[0], "Picture not found")
+                            self.assertEqual(self.words({**slide, "look": slide["look"] | {"lang": "de"}})[0], "Bild nicht gefunden")
+                        self.assertEqual(len(self.fetch("/image.raw", {"X-Wake": "button"})[1]), 48000)
+
+    def test_gallery_settings_are_checked(self):
+        slides = [self.text_slide(1), self.art_slide(size="fill", name=False, lang="de"), self.mountain_slide(name=False, lang="de")]
+        self.save(slides=slides)
+        self.assertEqual(server.document()["slides"], slides)
+        for bad in (self.art_slide(size="huge"), self.art_slide(size=None), self.art_slide(lang="fr"), self.mountain_slide(lang=1)):
+            self.refused_save(slides=[bad])
+        self.assertIn("one slide only", self.refused_save(slides=[self.art_slide(1), self.art_slide(2)]))
+        self.assertIn("one slide only", self.refused_save(slides=[self.mountain_slide(1), self.mountain_slide(2)]))
+        self.assertEqual(server.document()["slides"], slides)
 
     def test_every_text_is_in_german(self):
         """No English text is left on any slide or block, without data, with data and with old data."""
