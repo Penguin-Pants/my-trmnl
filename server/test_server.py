@@ -245,6 +245,26 @@ class ServerTest(unittest.TestCase):
         self.assertNotEqual(normal, low)
         self.assertTrue(json.loads(self.fetch("/state")[1])["low"])
 
+    def test_battery_percent_follows_the_curve(self):
+        self.assertEqual([server.battery_percent(volts) for volts in (0.5, 3.27, 3.49, 3.75, 3.88, 4.15, 4.3)],
+                         [0, 0, 20, 50, 75, 100, 100])
+        steps = [server.battery_percent(volts / 100) for volts in range(300, 450)]
+        self.assertEqual(steps, sorted(steps))
+
+    def test_battery_is_on_every_slide_in_both_directions(self):
+        def corner(slide, portrait):
+            image = server.render(slide, [], [], portrait)
+            box = (image.width - 70, image.height - 19, image.width, image.height)
+            return image.crop(box).convert("L").histogram()[0]  # number of black dots
+        for slide in (self.text_slide(1), self.weather_slide(), self.school_slide()):
+            for portrait in (False, True):
+                dots = {}
+                for volts in ("", "3.3", "3.6", "4.2"):
+                    server.store(battery=volts)
+                    dots[volts] = corner(slide, portrait)
+                self.assertEqual(dots[""], 0)  # nothing before the first report
+                self.assertTrue(0 < dots["3.6"] < dots["4.2"] < dots["3.3"], dots)  # low is white on black
+
     def wake(self, reason):
         self.fetch("/image.raw", {"X-Wake": reason} if reason else {})
         return int(server.load()["slide"])

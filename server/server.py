@@ -87,6 +87,10 @@ MAX_PIXELS = 50_000_000
 MAX_PICTURES = 200  # files, with those that Undo can still bring back
 PICTURE_GRACE = 24 * 60 * 60  # how long a removed picture stays for Undo
 LOW_BATTERY_VOLTS = 3.5  # estimate for a single LiPo cell, not measured on this device
+# (volts, percent) for a TRMNL 7.5" kit, posted by one user, so the percent is an estimate:
+# https://community.home-assistant.io/t/trmnl-7-5-og-diy-kit-battery-voltage-status-not-working/945150
+BATTERY_CURVE = ((3.27, 0), (3.30, 5), (3.41, 10), (3.49, 20), (3.58, 30), (3.68, 40), (3.75, 50), (3.80, 60),
+                 (3.85, 70), (3.91, 80), (3.96, 90), (4.15, 100))
 
 
 class Refused(ValueError):
@@ -1340,6 +1344,32 @@ def draw_free(image, draw, slide):
             draw.text((x, y + down), line, font=font, fill=0, anchor="mm")
 
 
+def battery_percent(volts):
+    """The charge that belongs to this voltage, on straight lines between the points of the curve."""
+    if volts <= BATTERY_CURVE[0][0]:
+        return 0
+    for (low, start), (high, end) in zip(BATTERY_CURVE, BATTERY_CURVE[1:]):
+        if volts < high:
+            return round(start + (volts - low) / (high - low) * (end - start))
+    return 100
+
+
+def draw_battery(draw, volts, screen, small):
+    """A small battery and its percent, bottom right. White on black when the battery is low."""
+    width, height = screen
+    charge = battery_percent(volts)
+    paper, pen = (0, 1) if volts < LOW_BATTERY_VOLTS else (1, 0)
+    text = f"{charge}%"
+    left, top = width - 33 - math.ceil(width_of(text, small)), height - 13
+    draw.rectangle((left - 5, height - 19, width - 1, height - 1), fill=paper)  # readable on pictures
+    draw.rectangle((left, top, left + 19, top + 9), outline=pen)
+    draw.rectangle((left + 20, top + 3, left + 21, top + 6), fill=pen)
+    level = round(16 * charge / 100)
+    if level:
+        draw.rectangle((left + 2, top + 2, left + 1 + level, top + 7), fill=pen)
+    draw.text((width - 6, height - 8), text, font=small, fill=pen, anchor="rm")
+
+
 def render(slide, kids, tests, portrait=False):
     """The one source for the device image and the preview, upright (mode "1")."""
     settings = load()
@@ -1359,9 +1389,8 @@ def render(slide, kids, tests, portrait=False):
     updated = datetime.now().strftime("Updated %d.%m.%Y %H:%M")
     draw.rectangle((2, height - 17, 10 + draw.textlength(updated, font=small), height - 1), fill=1)  # readable on pictures
     draw.text((6, height - 8), updated, font=small, fill=0, anchor="lm")
-    if settings["battery"] and float(settings["battery"]) < LOW_BATTERY_VOLTS:
-        draw.rectangle((width - 116, height - 20, width - 1, height - 1), fill=0)
-        draw.text((width - 58, height - 10), "Battery low", font=load_font(16), fill=1, anchor="mm")
+    if settings["battery"]:  # empty until the device reports for the first time
+        draw_battery(draw, float(settings["battery"]), screen, small)
     return image
 
 
@@ -1462,7 +1491,7 @@ class Handler(BaseHTTPRequestHandler):
             get_ready(slide)
             self.reply("image/png", to_png(render(slide, doc["kids"], doc["tests"], doc["portrait"])))
         elif url.path == "/image.raw":
-            # store first, so a low battery warning is already in this image
+            # store first, so this image already shows the new battery level
             remember_device(self.headers)
             self.log_message("device battery=%s wake=%s", self.headers.get("X-Battery"), self.headers.get("X-Wake"))
             wake = self.headers.get("X-Wake")
