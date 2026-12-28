@@ -148,6 +148,9 @@ class ServerTest(unittest.TestCase):
     def mountain_slide(self, number=6, hidden=False, **look):
         return {"id": number, "type": "mountain", "hidden": hidden, "look": {"name": True, "lang": "en"} | look}
 
+    def word_slide(self, number=4, hidden=False, **look):
+        return {"id": number, "type": "word", "hidden": hidden, "look": {"example": True, "lang": "de"} | look}
+
     def departures_slide(self, number=7, hidden=False, **look):
         return {"id": number, "type": "departures", "hidden": hidden, "look": DEPARTURES_LOOK | {"stop": STOP} | look}
 
@@ -226,7 +229,7 @@ class ServerTest(unittest.TestCase):
         photo = self.upload(picture_bytes(color=(120, 120, 120)))["photo"]
         server.refresh_weather()
         slides = [self.text_slide(1), self.photo_slide(2, photo), self.weather_slide(), self.school_slide(),
-                  self.art_slide(), self.mountain_slide()]
+                  self.art_slide(), self.mountain_slide(), self.word_slide()]
         self.save(slides=slides, **self.school_data(3))
         server.refresh_weather()
         for slide in slides[1:] + slides[:1]:
@@ -269,7 +272,7 @@ class ServerTest(unittest.TestCase):
             image = server.render(slide, [], [], portrait)
             box = (image.width - 70, image.height - 19, image.width, image.height)
             return image.crop(box).convert("L").histogram()[0]  # number of black dots
-        for slide in (self.text_slide(1), self.weather_slide(), self.school_slide(), self.art_slide(), self.mountain_slide()):
+        for slide in (self.text_slide(1), self.weather_slide(), self.school_slide(), self.art_slide(), self.mountain_slide(), self.word_slide()):
             for portrait in (False, True):
                 dots = {}
                 for volts in ("", "3.3", "3.6", "4.2"):
@@ -1140,7 +1143,7 @@ class ServerTest(unittest.TestCase):
         self.calendar((1, 1, "Paper"), kind="waste")
         blocks = [self.block("weather"), self.block("trains", stop=STOP), self.block("tests"), self.block("date"),
                   self.block("countdown", event="Trip", day=DAYS[3]), self.block("waste"), self.block("calendar"),
-                  self.block("shopping"), self.block("bitcoin")]
+                  self.block("shopping"), self.block("bitcoin"), self.block("word")]
         slides = [self.block_slide(*[block | {"id": 1}], number=number + 1, name=f"Slide {number}")
                   for number, block in enumerate(blocks)]
         data = self.school_data(3)
@@ -1343,6 +1346,84 @@ class ServerTest(unittest.TestCase):
         self.assertIn("one slide only", self.refused_save(slides=[self.mountain_slide(1), self.mountain_slide(2)]))
         self.assertEqual(server.document()["slides"], slides)
 
+    # ---- German word of the day
+
+    def test_words_are_complete(self):
+        words = json.loads(server.WORDS.read_text(encoding="utf-8"))
+        self.assertEqual(len({entry["word"] for entry in words}), len(words))
+        self.assertIn(f"After {len(words)} days the words start again", self.fetch("/")[1].decode())
+        for entry in words:
+            self.assertEqual(list(entry), ["article", "word", "forms", "meaning", "example", "origin"])
+            self.assertIn(entry["article"], ("", "der", "die", "das"))
+            for key in ("word", "forms", "meaning", "example", "origin"):
+                self.assertTrue(entry[key] and entry[key] == entry[key].strip(), entry)
+            self.assertRegex(entry["example"], r"[.!?]$")
+            self.assertRegex(entry["origin"], r"[.!?]$")
+        self.assertRegex((server.WORDS.parent / "Dockerfile").read_text(), r"(?m)^COPY .*\bwords\.json\b")
+
+    def test_every_word_fits_on_the_slide_and_in_the_block(self):
+        words = json.loads(server.WORDS.read_text(encoding="utf-8"))
+        first = len(words) * 6000
+        for number, entry in enumerate(words):
+            self.on_day(date.fromordinal(first + number))
+            article = [entry["article"] + " "] * bool(entry["article"])
+            for portrait in (False, True):
+                drawn = self.words(self.word_slide(), portrait=portrait)
+                self.assertEqual(" ".join(drawn[2:-1]), " ".join([*article, entry["word"], entry["forms"], entry["meaning"],
+                                                                 entry["example"], entry["origin"]]))
+                image = server.render(self.word_slide(), [], [], portrait).convert("L")
+                side = 26 if portrait else 38
+                empty = [(0, 58, side, image.height - 20), (image.width - side, 58, image.width, image.height - 20),
+                         (0, 57, image.width, 60), (0, image.height - 24, image.width, image.height - 20)]
+                self.assertEqual([image.crop(box).getextrema() for box in empty], [(255, 255)] * 4, (entry["word"], portrait))
+            drawn = self.words(self.block_slide(self.block("word", land=(16, 16, 368, 192))))
+            self.assertEqual(" ".join(drawn[:-1]), " ".join(["Wort des Tages", *article, entry["word"], entry["meaning"], entry["example"]]))
+
+    def test_word_changes_every_day_and_starts_again(self):
+        days = len(json.loads(server.WORDS.read_text(encoding="utf-8")))
+        for slide in (self.word_slide(), self.block_slide(self.block("word"))):
+            def drawn(away):
+                self.on_day(date(2026, 12, 31) + timedelta(away))
+                return [text for text in self.words(slide) if "202" not in text]
+            first = drawn(0)
+            self.assertEqual(drawn(0), first)
+            self.assertNotEqual(drawn(1), first)
+            self.assertNotEqual(drawn(days - 1), first)
+            self.assertEqual(drawn(days), first)
+
+    def test_word_without_example_and_in_a_small_block(self):
+        self.on_day(date(2027, 5, 3))
+        entry = server.todays_word()
+        drawn = " ".join(self.words(self.word_slide(example=False)))
+        self.assertIn(entry["meaning"], drawn)
+        self.assertNotIn(entry["example"], drawn)
+        self.assertNotIn(entry["origin"], drawn)
+        self.assertIn("Montag, 03 Mai 2027", drawn)
+        self.assertTrue(drawn.split(" Stand ")[1])  # the line below is German too
+        small = self.words(self.block_slide(self.block("word", land=(16, 16, 288, 48))))
+        self.assertEqual(small[-2], entry["word"])  # only the word has room
+
+    def test_lost_or_broken_word_list_does_not_stop_the_device(self):
+        with tempfile.TemporaryDirectory() as folder:
+            words = Path(folder) / "words.json"
+            slides = [self.word_slide(), self.block_slide(self.block("word"))]
+            self.save(slides=slides)
+            for content in (None, b"{", b"[]", b"{}", b"[1]", b"[{}]", b"\xff"):
+                if content is not None:
+                    words.write_bytes(content)
+                with unittest.mock.patch.object(server, "WORDS", words):
+                    for slide in slides:
+                        self.assertIn("Kein Wort gefunden", self.words(slide))
+                        self.assertEqual(len(self.fetch("/image.raw", {"X-Wake": "button"})[1]), 48000)
+
+    def test_word_settings_are_checked(self):
+        slides = [self.text_slide(1), self.word_slide(example=False), self.block_slide(self.block("word", example=False), number=3)]
+        self.save(slides=slides)
+        self.assertEqual(server.document()["slides"], slides)
+        self.refused_save(slides=[self.word_slide(lang="fr")])
+        self.assertIn("one slide only", self.refused_save(slides=[self.word_slide(1), self.word_slide(2)]))
+        self.assertEqual(server.document()["slides"], slides)
+
     def test_every_text_is_in_german(self):
         """No English text is left on any slide or block, without data, with data and with old data."""
         class Strict(dict):
@@ -1368,6 +1449,7 @@ class ServerTest(unittest.TestCase):
             for view in server.DEPARTURE_VIEWS:
                 yield self.departures_slide(view=view, lang="de", split="below", sides=["Rein", "Raus"])
             yield self.departures_slide(stop=None, lang="de")
+            yield self.word_slide()
 
         def check(*wanted, **data):
             drawn = set()
