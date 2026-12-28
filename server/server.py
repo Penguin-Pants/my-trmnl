@@ -24,6 +24,7 @@ PORT = 8080
 DB_PATH = os.environ.get("DB_PATH", "/data/trmnl.db")
 PAGE = Path(__file__).with_name("page.html").read_bytes()
 SHOPPING_PAGE = Path(__file__).with_name("shopping.html").read_bytes()
+WORDS = Path(__file__).with_name("words.json")  # the German words of the day
 GALLERY = Path(__file__).with_name("gallery")  # the artworks and mountains, with their names in gallery.json
 DEFAULTS = {"message": "Write a message on the web page.", "size": "medium", "minutes": "60",
             "quiet": "0", "quiet_from": "23:00", "quiet_to": "06:00",  # no updates between these times
@@ -84,6 +85,7 @@ WEATHER_FACTS = ("feels", "rain", "wind", "sun")
 WEATHER_LOOK = {"view": "full", "show": list(WEATHER_FACTS), "lang": "en"}
 ART_LOOK = {"size": "whole", "name": True, "lang": "en"}
 MOUNTAIN_LOOK = {"name": True, "lang": "en"}
+WORD_LOOK = {"example": True, "lang": "de"}  # the words are explained in German, so the line below is German too
 DEPARTURE_VIEWS = ("rows", "list", "badges")
 DEPARTURE_SPLITS = ("", "below", "beside")
 DEPARTURES_LOOK = {"view": "rows", "stop": None, "lines": [], "clock": False, "split": "", "lang": "en",
@@ -115,7 +117,8 @@ BLOCKS = {  # kind: (styles, first settings)
     "waste": (("next", "list"), {"style": "next", "off": []} | LIST_LOOK),
     "calendar": (("today", "days"), {"style": "days", "off": []} | LIST_LOOK),
     "shopping": (("list",), {"style": "list"} | LIST_LOOK),
-    "bitcoin": (("both", "eur", "usd"), {"style": "both"})}
+    "bitcoin": (("both", "eur", "usd"), {"style": "both"}),
+    "word": (("card",), {"style": "card"} | WORD_LOOK)}
 BLOCK_FRAMES = ("none", "box", "top", "dots")
 BLOCK_TEXT = {"small": 20, "medium": 26, "large": 34}
 BLOCK_ROOM = {"land": (800, 448), "port": (480, 768)}  # the lines below belong to "Updated" and the battery
@@ -324,6 +327,8 @@ def check_block(data):
         checked["kid"] = whole(look["kid"], 0, MAX_ID)
     elif kind == "date":
         checked["week"] = look["week"] is True
+    elif kind == "word":
+        checked["example"] = look["example"] is True
     elif kind == "countdown":
         checked["event"] = clean(look["event"], 40, "The event", empty=True)
         try:
@@ -383,7 +388,7 @@ def check_moves(moves):
 
 
 def check_slide(data, photos, screen):
-    kind = one_of(data["type"], ("free", "weather", "tests", "departures", "art", "mountain"))
+    kind = one_of(data["type"], ("free", "weather", "tests", "departures", "art", "mountain", "word"))
     slide = {"id": whole(data["id"], 1, MAX_ID), "type": kind, "hidden": data["hidden"] is True}
     if kind == "free":
         photo = data["photo"]
@@ -407,6 +412,9 @@ def check_slide(data, photos, screen):
         look = (ART_LOOK if kind == "art" else MOUNTAIN_LOOK) | look
         size = {"size": one_of(look["size"], ("whole", "fill"))} if kind == "art" else {}
         return slide | {"look": size | {"name": look["name"] is True, "lang": one_of(look["lang"], LANGUAGES)}}
+    if kind == "word":
+        look = WORD_LOOK | look
+        return slide | {"look": {"example": look["example"] is True, "lang": one_of(look["lang"], LANGUAGES)}}
     look = TESTS_LOOK | look  # a slide from before the title has no "title" and "moves"
     columns = some_of(look["cols"], COLUMNS)
     if not columns:
@@ -457,8 +465,8 @@ def check_slides(data, photos, screen):
     if sum("night" in slide for slide in slides) > 1:
         raise Refused("Only one slide can be the good night screen.")
     kinds = [slide["type"] for slide in slides]
-    if any(kinds.count(kind) > 1 for kind in ("weather", "tests", "art", "mountain")):
-        raise Refused("Weather, school tests, daily art and mountain lines can each be on one slide only.")
+    if any(kinds.count(kind) > 1 for kind in ("weather", "tests", "art", "mountain", "word")):
+        raise Refused("Weather, school tests, daily art, mountain lines and the word of the day can each be on one slide only.")
     return slides
 
 
@@ -581,12 +589,12 @@ def select(advance):
     return slides[place], place
 
 
-def load_font(size, bold=False):
+def load_font(size, bold=False, serif=False):
     # Pillow's built-in font has no umlauts
     try:
-        return ImageFont.truetype("DejaVuSans-Bold.ttf" if bold else "DejaVuSans.ttf", size)  # in the container
+        return ImageFont.truetype(f"DejaVu{'Serif' if serif else 'Sans'}{'-Bold' if bold else ''}.ttf", size)  # in the container
     except OSError:
-        return ImageFont.truetype("arialbd.ttf" if bold else "arial.ttf", size)  # for tests on Windows
+        return ImageFont.truetype(f"{'times' if serif else 'arial'}{'bd' if bold else ''}.ttf", size)  # for tests on Windows
 
 
 def width_of(text, font):
@@ -1989,6 +1997,94 @@ def block_bitcoin(image, draw, w, h, look, kids, tests):
         say(draw, left, part * (number + 1.1), text, size, w - left)
 
 
+def todays_word():
+    """The word of today, or None if the list is lost or broken. After the last one comes the first one again."""
+    try:
+        words = json.loads(WORDS.read_text(encoding="utf-8"))
+        word = words[date.today().toordinal() % len(words)]
+        return {key: str(word[key]) for key in ("article", "word", "forms", "meaning", "example", "origin")}
+    except (OSError, ValueError, LookupError, TypeError, ZeroDivisionError):  # it must not stop the device
+        return None
+
+
+def headword(draw, x, y, entry, size, width):
+    """The article and the bold word on one line, with the top at y. They get smaller to fit the width."""
+    while True:
+        plain, bold = load_font(size, serif=True), load_font(size, bold=True, serif=True)
+        article = f"{entry['article']} " if entry["article"] else ""
+        start = width_of(article, plain) or max(0, -bold.getbbox(entry["word"], anchor="ls")[0])  # the hook of a "j"
+        if size <= 12 or start + width_of(entry["word"], bold) <= width:
+            break
+        size -= 2
+    if article:
+        draw.text((x, y + size * 0.8), article, font=plain, fill=0, anchor="ls")
+    draw.text((x + start, y + size * 0.8), entry["word"], font=bold, fill=0, anchor="ls")
+
+
+def paragraphs(texts, width):
+    """(font, lines, step, top) for each (text, size, gap above), and the height of all."""
+    parts, top = [], 0
+    for text, size, gap in texts:
+        font, step = load_font(size), size * 4 // 3
+        lines = wrap(text, font, width)
+        parts.append((font, lines, step, top + gap))
+        top += gap + len(lines) * step
+    return parts, top
+
+
+def draw_paragraphs(draw, x, y, parts):
+    for font, lines, step, top in parts:
+        for number, line in enumerate(lines):
+            draw.text((x, y + top + number * step), line, font=font, fill=0, anchor="lt")
+
+
+def draw_word(draw, look, screen):
+    entry, today, (width, height) = todays_word(), date.today(), screen
+    if not entry:
+        say(draw, width / 2, height / 2, "Kein Wort gefunden", 26, width - 40, "mm")
+        return
+    tall = height > width
+    side = 28 if tall else 40
+    room, top, bottom = width - 2 * side, 56, height - FOOTER - 4
+    t = language({"lang": "de"})
+    day = f"{t(today.strftime('%A'))}, {today.day:02} {t(today.strftime('%b'))}{'' if today.month == 5 else '.'} {today.year}"
+    say(draw, side, 34, "Wort des Tages", 20, room * 0.4)
+    say(draw, width - side, 34, day, 20, room * 0.58, "rm")
+    draw.rectangle((side, 54, width - side - 1, 55), fill=0)
+    for scale in range(100, 40, -5):  # a long text gets smaller until it fits
+        size = (72 if tall else 100) * scale // 100
+        texts = [(entry["forms"], 22 * scale // 100, 14), (entry["meaning"], 34 * scale // 100, 16)]
+        if look["example"]:
+            texts += [(entry["example"], (30 if tall else 26) * scale // 100, 44), (entry["origin"], (24 if tall else 22) * scale // 100, 8)]
+        parts, below = paragraphs(texts, room)
+        if size + below <= bottom - top - 20:
+            break
+    y = top + (bottom - top - size - below) // 2
+    headword(draw, side, y, entry, size, room)
+    draw_paragraphs(draw, side, y + size, parts)
+    if look["example"]:
+        dotted(draw, side, width - side, y + size + parts[2][3] - 22)
+
+
+def block_word(image, draw, w, h, look, kids, tests):
+    entry = todays_word()
+    if not entry:
+        say(draw, 0, h / 2, "Kein Wort gefunden", 26, w)
+        return
+    texts = [(entry["meaning"], 20, 6)] + [(entry["example"], 18, 8)] * look["example"]
+    for count in range(len(texts), 0, -1):  # the example goes first when there is no room
+        for scale in range(200, 95 if count > 1 else 75, -5):
+            title, size = 16 * scale // 100, 40 * scale // 100
+            parts, below = paragraphs([(text, points * scale // 100, gap) for text, points, gap in texts[:count]], w)
+            if title + 8 + size + below <= h:
+                say(draw, 0, title * 0.6, "Wort des Tages", title, w)
+                headword(draw, 0, title + 8, entry, size, w)
+                draw_paragraphs(draw, 0, title + 8 + size, parts)
+                return
+    size = min(40, h * 3 // 4)
+    headword(draw, 0, (h - size) / 2, entry, size, w)
+
+
 def draw_block(item, size, kids, tests):
     """A block as a picture of its own, so nothing can reach over its edge."""
     image, look = Image.new("1", size, 1), item["look"]
@@ -1998,7 +2094,7 @@ def draw_block(item, size, kids, tests):
     inner = Image.new("1", (w - 2 * side, h - top - (top if side else 0)), 1)
     paint = {"weather": block_weather, "trains": block_trains, "tests": block_tests, "date": block_date,
              "countdown": block_countdown, "waste": block_waste, "calendar": block_calendar,
-             "shopping": block_shopping, "bitcoin": block_bitcoin}[item["kind"]]
+             "shopping": block_shopping, "bitcoin": block_bitcoin, "word": block_word}[item["kind"]]
     paint(inner, ImageDraw.Draw(inner), *inner.size, look, kids, tests)
     image.paste(inner, (side, top))
     if side:
@@ -2137,6 +2233,8 @@ def render(slide, kids, tests, portrait=False):
         draw_departures(draw, slide["look"], screen)
     elif slide["type"] in ("art", "mountain"):
         draw_gallery(image, draw, slide["type"], slide["look"])
+    elif slide["type"] == "word":
+        draw_word(draw, slide["look"], screen)
     else:
         draw_free(image, draw, slide, kids, tests)
 

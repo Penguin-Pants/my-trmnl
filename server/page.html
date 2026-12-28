@@ -198,7 +198,7 @@ const FACTS = { feels: "Feels like", rain: "Chance of rain", wind: "Wind", sun: 
 const TESTS_LOOK = { style: "list", gap: "Medium", rows: "Normal", side: false, cols: ["date", "days", "subject", "note"],
   title: "", moves: { landscape: {}, portrait: {} } };
 const WEATHER_LOOK = { view: "full", show: Object.keys(FACTS), lang: "en" };
-const ART_LOOK = { size: "whole", name: true, lang: "en" }, MOUNTAIN_LOOK = { name: true, lang: "en" };
+const ART_LOOK = { size: "whole", name: true, lang: "en" }, MOUNTAIN_LOOK = { name: true, lang: "en" }, WORD_LOOK = { example: true, lang: "de" };
 const BOARDS = { rows: "One row per direction", list: "One list by time", badges: "Badges with minutes" };
 const SPLITS = { "": "All together", below: "One below the other", beside: "Side by side" };
 const SIDES = ["Towards Hauptbahnhof", "Away from Hauptbahnhof"];
@@ -226,6 +226,8 @@ const BLOCKS = {
     sizes: [[240, 128], [288, 224], [368, 432]], look: { style: "list", ...LISTED } },
   bitcoin: { name: "Bitcoin price", help: "In EUR, USD or both", styles: { both: "EUR and USD", eur: "EUR", usd: "USD" },
     sizes: [[240, 80], [320, 128], [480, 192]], look: { style: "both" } },
+  word: { name: "German word", help: "A rare word, a new one every day", styles: { card: "Card" },
+    sizes: [[288, 128], [368, 192], [560, 288]], look: { style: "card", ...WORD_LOOK } },
 };
 const FRAMES = { none: "None", box: "Box", top: "Line on top", dots: "Dotted line on top" }, TEXTS = { small: "Small", medium: "Medium", large: "Large" };
 const STRIP = [[368, 80], [480, 96], [768, 112]];  // sizes of "Next trains" with badges side by side
@@ -265,7 +267,7 @@ const visible = entry => !entry.hidden && !entry.night && !(entry.type === "test
 const lastVisible = entry => !entry.hidden && !entry.night && doc.slides.filter(other => !other.hidden && !other.night).length < 2;
 const asleep = entry => entry.night && !entry.hidden && doc.quiet.on;  // the device shows it in the sleep period
 const nameOf = entry => entry.type === "tests" ? "School tests" : entry.type === "weather" ? "Weather"
-  : entry.type === "art" ? "Daily art" : entry.type === "mountain" ? "Mountain lines"
+  : entry.type === "art" ? "Daily art" : entry.type === "mountain" ? "Mountain lines" : entry.type === "word" ? "German word"
   : entry.type === "departures" ? entry.look.stop?.name || "U-Bahn"
   : entry.name?.trim() || (entry.night && "Good night") || (entry.photo ? "Photo" : entry.items.find(part => part.kind === "text" && part.text.trim())?.text
     || entry.items.filter(part => BLOCKS[part.kind]).map(part => BLOCKS[part.kind].name).join(", ") || (entry.items.length ? "Symbols" : "Blank"));
@@ -365,7 +367,7 @@ function replace(data) {
 // and while you drag or type only the newest state is drawn.
 const counts = entry => entry.look?.view === "badges" || entry.items?.some(part => part.look?.style === "badges");
 const keyOf = entry => JSON.stringify([doc.portrait, entry.type, entry.photo, entry.crop, entry.items, entry.look,
-  has(entry, "tests") && [doc.kids, doc.tests], entry.items?.length && inDays(0), ["tests", "art", "mountain"].includes(entry.type) && inDays(0),
+  has(entry, "tests") && [doc.kids, doc.tests], entry.items?.length && inDays(0), ["tests", "art", "mountain", "word"].includes(entry.type) && inDays(0),
   has(entry, "weather") && [info.place, info.fetched],
   (has(entry, "calendar") || has(entry, "waste")) && [info.calendars, new Date().getHours()],
   has(entry, "shopping") && info.shopping,
@@ -707,6 +709,11 @@ function mountainPanel(look) {
       United States 3DEP (formerly NED) and global GMTED2010 and SRTM terrain data courtesy of the U.S. Geological Survey.</p></details>`;
 }
 
+const WORD_HELP = `<p class="soft">A rare German word, explained in German. A new one every day. After 365 days the words start again.</p>
+    <p class="soft">The meanings and origins were compared with the <a href="https://www.dwds.de/">DWDS</a> dictionary.</p>`;
+const exampleChoice = (look, text) => `<label class="pick"><input type="checkbox" data-flag="example" ${look.example ? "checked" : ""}>${text}</label>`;
+const wordPanel = look => `<h2>German word</h2><div class="gap">${exampleChoice(look, "Show an example and the origin")}</div>${WORD_HELP}`;
+
 function cityPanel() {
   return `<form data-form="city"><label>City<input name="city" maxlength="80" required value="${esc(info.city)}"></label><button class="main">Change city</button></form>
     <p class="soft">Forecast for ${esc(info.place)}.</p>
@@ -796,7 +803,7 @@ function blockPanel(part) {
       <label>Date<input type="date" id="day" max="2099-12-31" value="${look.day}"></label>` : "")
     + (Object.keys(styles).length > 1 ? group(kind === "bitcoin" ? "Currency" : "Style", choice("style", Object.entries(styles), look.style)) : "")
     + (kind === "tests" ? group("Kids", choice("kid", [["0", "All kids"], ...doc.kids.map(kid => [String(kid.id), esc(kid.name)])], look.kid)) : "")
-    + languageChoice(look)
+    + (kind === "word" ? exampleChoice(look, "Show an example if there is room") : languageChoice(look))
     + group("Size of the block", `<div class="bar">${sizes}</div>`)
     + ("text" in look && !(kind === "waste" && look.style === "next") ? group("Size of the text", choice("text", Object.entries(TEXTS), look.text)) + flag("head", "Show a heading") : "")
     + (look.style === "badges" ? badgeHelp(look) : "")
@@ -807,7 +814,7 @@ function blockPanel(part) {
       : kind === "weather" ? cityPanel() : kind === "tests" ? '<p class="soft">You add and change tests on the School tests slide.</p>'
       : kind === "shopping" ? `<p>${info.shopping.length} to buy. <a href="/shopping">Open the shopping list</a></p>
         <p class="soft">There you add and tick off items, and you find the steps for Siri.</p>`
-      : kind === "bitcoin" ? '<p class="soft">Price from <a href="https://www.coinbase.com/">Coinbase</a>. The display gets a new price each time it shows this slide.</p>' : "");
+      : kind === "bitcoin" ? '<p class="soft">Price from <a href="https://www.coinbase.com/">Coinbase</a>. The display gets a new price each time it shows this slide.</p>' : kind === "word" ? WORD_HELP : "");
 }
 
 function freePanel(entry) {
@@ -836,7 +843,7 @@ function side() {
   const entry = slide(), open = [...$("side").querySelectorAll("details[open]")].map(element => element.id);
   $("side").innerHTML = entry.type === "weather" ? weatherPanel(entry.look)
     : entry.type === "departures" ? departuresPanel(entry)
-    : entry.type === "art" ? artPanel(entry.look) : entry.type === "mountain" ? mountainPanel(entry.look)
+    : entry.type === "art" ? artPanel(entry.look) : entry.type === "mountain" ? mountainPanel(entry.look) : entry.type === "word" ? wordPanel(entry.look)
     : entry.type === "free" ? freePanel(entry) : tab === "look" ? layoutPanel(entry.look) : testsPanel();
   for (const id of open) if ($(id)) $(id).open = true;
 }
@@ -881,6 +888,7 @@ function menu(show) {
     + entry("newTests", "School tests", "List of upcoming tests", "tests")
     + entry("newArt", "Daily art", "A classic artwork, a new one every day", "art")
     + entry("newMountain", "Mountain lines", "A famous mountain, a new one every day", "mountain")
+    + entry("newWord", "German word", "A rare word, a new one every day", "word")
     + entry("newDepartures", "U-Bahn departures", "Next trains from your stop in Stuttgart");
 }
 
@@ -1011,6 +1019,7 @@ const actions = {
   newTests: () => insert([{ id: newId(), type: "tests", hidden: false, look: copy(TESTS_LOOK) }]),
   newArt: () => insert([{ id: newId(), type: "art", hidden: false, look: copy(ART_LOOK) }]),
   newMountain: () => insert([{ id: newId(), type: "mountain", hidden: false, look: copy(MOUNTAIN_LOOK) }]),
+  newWord: () => insert([{ id: newId(), type: "word", hidden: false, look: copy(WORD_LOOK) }]),
   newDepartures: () => insert([{ id: newId(), type: "departures", hidden: false, look: copy(DEPARTURES_LOOK) }]),
   swap: () => setLook({ sides: [...sidesOf(slide().look)].reverse() }),
   stop: element => {
