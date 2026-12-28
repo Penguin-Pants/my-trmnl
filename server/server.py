@@ -39,11 +39,11 @@ DEFAULTS = {"message": "Write a message on the web page.", "size": "medium", "mi
 MAX_KIDS, MAX_TESTS, MAX_SLIDES, MAX_ITEMS = 8, 200, 60, 30
 MAX_ID = 2**53 - 1  # the largest whole number that a browser keeps exactly
 # the server has no German locale
-GERMAN_MONTHS = ("Jan.", "Feb.", "März", "Apr.", "Mai", "Juni", "Juli", "Aug.", "Sep.", "Okt.", "Nov.", "Dez.")
 LANGUAGES = ("en", "de")
 GERMAN = {  # every text that the server draws, except the ones that a person typed. A test finds missing ones.
     "Updated": "Stand", "as of": "Stand", "Today": "Heute", "Tomorrow": "Morgen", "today": "heute", "tomorrow": "morgen",
-    "in {} days": "in {} Tagen", "+{} more": "+{} weitere",
+    "in {} days": "in {} Tagen", "Week": "KW", "week": "KW", "+{} more": "+{} weitere",
+    "Mar": "Mär", "May": "Mai", "Oct": "Okt", "Dec": "Dez",  # the other short months are the same
     "Monday": "Montag", "Tuesday": "Dienstag", "Wednesday": "Mittwoch", "Thursday": "Donnerstag", "Friday": "Freitag",
     "Saturday": "Samstag", "Sunday": "Sonntag",
     "Date": "Datum", "Days left": "Wann", "Subject": "Fach", "Note": "Notiz", "Kid": "Kind",
@@ -1810,13 +1810,10 @@ def block_tests(image, draw, w, h, look, kids, tests):
 
 def block_date(image, draw, w, h, look, kids, tests):
     day = date.today()
-    name, number, week = language(look)(day.strftime("%A")), str(day.day), day.isocalendar().week
-    if look.get("lang") == "de":
-        number, month = f"{day.day:02}", f"{GERMAN_MONTHS[day.month - 1]} {day.year}"
-        week, with_week = f"KW {week}", f"{month}, KW {week}"
-    else:
-        month = day.strftime("%B")
-        week, with_week = f"Week {week}", f"{month}, week {week}"
+    t, number, week = language(look), f"{day.day:02}", day.isocalendar().week
+    name, month = t(day.strftime("%A")), t(day.strftime("%b"))
+    month = f"{month}{'' if day.month == 5 else '.'} {day.year}"  # May is a whole word, so it has no dot
+    week, with_week = f"{t('Week')} {week}", f"{month}, {t('week')} {week}"
     if look["style"] == "sheet":
         draw.rectangle((0, 0, w - 1, h * 0.24), fill=0)
         say(draw, w / 2, h * 0.12, name, h * 0.16, w - 12, "mm", fill=1)

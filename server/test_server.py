@@ -1134,9 +1134,13 @@ class ServerTest(unittest.TestCase):
                 ("2026-12-03", german, ("Donnerstag, 03 Dez. 2026", "KW 49")),
                 ("2026-12-28", german | {"style": "sheet"}, ("Montag", "28", "Dez. 2026, KW 53")),
                 ("2027-01-01", german, ("Freitag, 01 Jan. 2027", "KW 53")),  # the week belongs to the old year
-                ("2027-03-06", german | {"style": "sheet", "week": False}, ("Samstag", "06", "März 2027")),
-                ("2026-12-03", english, ("Thursday, 3 December", "Week 49")),
-                ("2026-12-28", english | {"style": "sheet"}, ("Monday", "28", "December, week 53"))):
+                ("2027-03-06", german | {"style": "sheet", "week": False}, ("Samstag", "06", "Mär. 2027")),
+                ("2026-05-04", german, ("Montag, 04 Mai 2026",)),  # Mai is not shortened, so it has no dot
+                ("2026-07-31", german, ("Freitag, 31 Jul. 2026",)),
+                ("2026-04-03", english, ("Friday, 03 Apr. 2026", "Week 14")),
+                ("2026-05-04", english, ("Monday, 04 May 2026",)),
+                ("2026-12-03", english, ("Thursday, 03 Dec. 2026", "Week 49")),
+                ("2026-12-28", english | {"style": "sheet"}, ("Monday", "28", "Dec. 2026, week 53"))):
             with self.subTest(day=day, look=look), unittest.mock.patch.object(server, "date") as clock:
                 clock.today.return_value = date.fromisoformat(day)
                 block = self.block("date", land=(0, 0, 768, 200), **look)
