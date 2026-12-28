@@ -1244,6 +1244,11 @@ class ServerTest(unittest.TestCase):
         server.add_things([f"thing {number}" for number in range(99)])
         self.assertIn("The list is full", self.say("one more"))
         self.assertEqual(len(self.to_buy()), 100)
+        number = server.shopping_list()["items"][0]["id"]
+        self.post("/shopping/tick", {"id": number, "bought": True})
+        self.say("tea")
+        self.assertIn("The list is full", self.refused(400, "/shopping/tick", {"id": number, "bought": False}))
+        self.assertEqual((len(self.to_buy()), len(server.shopping_list()["bought"])), (100, 1))
         self.refused(400, "/shopping/say", {"words": "milk"})
 
     def test_tick_off_and_put_back(self):

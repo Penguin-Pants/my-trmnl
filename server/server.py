@@ -862,8 +862,8 @@ def add_things(names):
                 new.setdefault(name.casefold(), name)
                 db.execute("DELETE FROM shopping WHERE id = ?", (number,))
         db.executemany("INSERT INTO shopping (name) VALUES (?)", [(name,) for name in new.values()])
-        if new and db.execute("SELECT count(*) FROM shopping WHERE bought IS NULL").fetchone()[0] > MAX_SHOPPING:
-            raise Refused(f"The list is full. It holds up to {MAX_SHOPPING} items.")
+        if new:
+            check_room(db)
     return list(new.values())
 
 
@@ -873,10 +873,18 @@ def add_thing(data):
     return shopping_list()
 
 
+def check_room(db):
+    """Called after a change and before the commit, so a refusal undoes the change."""
+    if db.execute("SELECT count(*) FROM shopping WHERE bought IS NULL").fetchone()[0] > MAX_SHOPPING:
+        raise Refused(f"The list is full. It holds up to {MAX_SHOPPING} items.")
+
+
 def tick_thing(data):
+    bought = time.time() if data["bought"] is True else None
     with closing(connect()) as db, db:
-        db.execute("UPDATE shopping SET bought = ? WHERE id = ?",
-                   (time.time() if data["bought"] is True else None, whole(data["id"], 1, MAX_ID)))
+        db.execute("UPDATE shopping SET bought = ? WHERE id = ?", (bought, whole(data["id"], 1, MAX_ID)))
+        if not bought:
+            check_room(db)
     return shopping_list()
 
 
