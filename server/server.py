@@ -23,6 +23,7 @@ import ical
 PORT = 8080
 DB_PATH = os.environ.get("DB_PATH", "/data/trmnl.db")
 PAGE = Path(__file__).with_name("page.html").read_bytes()
+SHOPPING_PAGE = Path(__file__).with_name("shopping.html").read_bytes()
 DEFAULTS = {"message": "Write a message on the web page.", "size": "medium", "minutes": "60",
             "quiet": "0", "quiet_from": "23:00", "quiet_to": "06:00",  # no updates between these times
             "portrait": "0",
@@ -71,6 +72,8 @@ CALENDAR_LATE = 24 * 60 * 60  # from then on the block shows the day of the data
 CALENDAR_DAYS = 400  # how far ahead events are kept
 AGENDA_DAYS = 14  # how far ahead the calendar block looks
 MAX_CALENDARS, MAX_CALENDAR = 10, 10 * 1024 * 1024
+MAX_SHOPPING, MAX_THING = 100, 60  # things to buy, and letters of one thing
+BOUGHT_AGE = 7 * 24 * 60 * 60  # how long a bought thing can be put back
 # Small blocks on a free slide. "land" and "port" hold their place as [left, top, width, height] in dots.
 LIST_LOOK = {"text": "medium", "head": True}
 BLOCKS = {  # kind: (styles, first settings)
@@ -80,7 +83,8 @@ BLOCKS = {  # kind: (styles, first settings)
     "date": (("line", "sheet"), {"style": "line", "week": True, "lang": "en"}),
     "countdown": (("big", "line"), {"style": "big", "event": "", "day": ""}),
     "waste": (("next", "list"), {"style": "next", "off": []} | LIST_LOOK),
-    "calendar": (("today", "days"), {"style": "days", "off": []} | LIST_LOOK)}
+    "calendar": (("today", "days"), {"style": "days", "off": []} | LIST_LOOK),
+    "shopping": (("list",), {"style": "list"} | LIST_LOOK)}
 BLOCK_FRAMES = ("none", "box", "top")
 BLOCK_TEXT = {"small": 20, "medium": 26, "large": 34}
 BLOCK_ROOM = {"land": (800, 448), "port": (480, 768)}  # the lines below belong to "Updated" and the battery
@@ -135,6 +139,7 @@ def connect():
     # the url is a secret: state() never sends it. An uploaded file has none.
     db.execute("CREATE TABLE IF NOT EXISTS calendars (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT, name TEXT,"
                " url TEXT, fetched REAL, failed INTEGER, events TEXT)")
+    db.execute("CREATE TABLE IF NOT EXISTS shopping (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, bought REAL)")
     if not db.execute("SELECT 1 FROM settings WHERE key = 'version'").fetchone():
         migrate(db)
     return db
@@ -454,7 +459,7 @@ def state():
     return document() | {"photos": sizes, "next": select(True)[0]["id"], "city": settings["city"],
                          "place": settings["place"], "fetched": settings["fetched"], "seen": settings["seen"],
                          "battery": battery, "low": 0 < battery < LOW_BATTERY_VOLTS,
-                         "calendars": list_calendars()}
+                         "calendars": list_calendars(), "shopping": [entry["name"] for entry in shopping_list()["items"]]}
 
 
 def picture_path(number):
@@ -832,6 +837,76 @@ def list_calendars():
              "last": max((event[0][:10] for event in entry["events"]), default=""),
              "bins": sorted({title for start, _, _, title in entry["events"] if start[:10] >= today}) if kind == "waste" else []}
             for kind in CALENDAR_AGE for entry in stored_calendars(kind)]
+
+
+def shopping_list():
+    """What is still to buy, oldest first, and what was bought in the last days, newest first."""
+    with closing(connect()) as db:
+        rows = db.execute("SELECT id, name, bought FROM shopping WHERE bought IS NULL OR bought > ?"
+                          " ORDER BY bought DESC, id", (time.time() - BOUGHT_AGE,)).fetchall()
+    things = [({"id": number, "name": name}, bought) for number, name, bought in rows]
+    return {"items": [thing for thing, bought in things if bought is None],
+            "bought": [thing for thing, bought in things if bought is not None]}
+
+
+def add_things(names):
+    """Put all of the names on the list, or none. Returns those that were not on it yet."""
+    names = [clean(name, MAX_THING, "The item") for name in names]
+    names = [name[0].upper() + name[1:] for name in names]
+    with closing(connect()) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("DELETE FROM shopping WHERE bought <= ?", (time.time() - BOUGHT_AGE,))
+        known = {name.casefold(): (number, bought)
+                 for number, name, bought in db.execute("SELECT id, name, bought FROM shopping ORDER BY bought IS NULL")}
+        new = {}
+        for name in names:
+            number, bought = known.get(name.casefold(), (None, 0))
+            if bought is not None:  # new, or bought before
+                new.setdefault(name.casefold(), name)
+                db.execute("DELETE FROM shopping WHERE id = ?", (number,))
+        db.executemany("INSERT INTO shopping (name) VALUES (?)", [(name,) for name in new.values()])
+        if new:
+            check_room(db)
+    return list(new.values())
+
+
+def add_thing(data):
+    """One item from the page, exactly as it was typed."""
+    add_things([data["name"]])
+    return shopping_list()
+
+
+def check_room(db):
+    """Called after a change and before the commit, so a refusal undoes the change."""
+    if db.execute("SELECT count(*) FROM shopping WHERE bought IS NULL").fetchone()[0] > MAX_SHOPPING:
+        raise Refused(f"The list is full. It holds up to {MAX_SHOPPING} items.")
+
+
+def tick_thing(data):
+    bought = time.time() if data["bought"] is True else None
+    with closing(connect()) as db, db:
+        db.execute("UPDATE shopping SET bought = ? WHERE id = ?", (bought, whole(data["id"], 1, MAX_ID)))
+        if not bought:
+            check_room(db)
+    return shopping_list()
+
+
+def say_things(data):
+    """Items in one spoken sentence, from the iPhone shortcut. Returns the sentence that Siri says."""
+    try:
+        spoken = plain(data["text"], MAX_MESSAGE, "The text").strip().rstrip(".!")
+        # a comma inside a number stays: "1,5 Liter Milch"
+        names = re.split(r"(?:[;\n]|,(?!\d))\s*(?:(?:and|und)\s)?|\s(?:and|und|&)\s", spoken, flags=re.IGNORECASE)
+        names = [name for name in names if name.strip().lower() not in ("", "and", "und")]
+        if not names:
+            raise Refused("I did not hear an item.")
+        new = add_things(names)
+    except Refused as error:
+        return f"Nothing was added. {error}"
+    count = len(shopping_list()["items"])
+    if not new:
+        return f"Already on the list. {count} to buy."
+    return f"Added {', '.join(new)}. {count} to buy."
 
 
 def refresh_calendars():
@@ -1739,6 +1814,15 @@ def block_calendar(image, draw, w, h, look, kids, tests):
                "Nothing planned" if calendars else "Choose a calendar" if every else "Add a calendar")
 
 
+def block_shopping(image, draw, w, h, look, kids, tests):
+    def row(thing, y, size):
+        side = round(size * 0.7)
+        draw.rectangle((1, y - side // 2, 1 + side, y - side // 2 + side), outline=0, width=2)
+        say(draw, side + size // 2, y, thing["name"], size, w - side - size // 2, same_size=True)
+
+    block_rows(draw, w, h, look, "Shopping", shopping_list()["items"], row, "Nothing to buy")
+
+
 def draw_block(item, size, kids, tests):
     """A block as a picture of its own, so nothing can reach over its edge."""
     image, look = Image.new("1", size, 1), item["look"]
@@ -1747,7 +1831,8 @@ def draw_block(item, size, kids, tests):
     top = 6 if look["frame"] == "top" else min(side, h // 6)
     inner = Image.new("1", (w - 2 * side, h - top - (top if side else 0)), 1)
     paint = {"weather": block_weather, "trains": block_trains, "tests": block_tests, "date": block_date,
-             "countdown": block_countdown, "waste": block_waste, "calendar": block_calendar}[item["kind"]]
+             "countdown": block_countdown, "waste": block_waste, "calendar": block_calendar,
+             "shopping": block_shopping}[item["kind"]]
     paint(inner, ImageDraw.Draw(inner), *inner.size, look, kids, tests)
     image.paste(inner, (side, top))
     if side:
@@ -1914,6 +1999,10 @@ class Handler(BaseHTTPRequestHandler):
         url = urlsplit(self.path)
         if url.path == "/":
             self.reply("text/html; charset=utf-8", PAGE)
+        elif url.path == "/shopping":
+            self.reply("text/html; charset=utf-8", SHOPPING_PAGE)
+        elif url.path == "/shopping/items":
+            self.answer(shopping_list())
         elif url.path == "/state":
             self.answer(state())
         elif url.path == "/preview.png":
@@ -1943,7 +2032,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         actions = {"/save": save, "/preview": preview, "/city": set_city, "/stops": find_stops, "/upload": add_picture,
-                   "/calendar": add_calendar, "/forget": remove_calendar}
+                   "/calendar": add_calendar, "/forget": remove_calendar,
+                   "/shopping/add": add_thing, "/shopping/tick": tick_thing, "/shopping/say": say_things}
         if self.path not in actions:
             self.answer({"error": "Unknown address."}, 404)
             return
@@ -1973,7 +2063,9 @@ class Handler(BaseHTTPRequestHandler):
             print(f"{self.path}: {type(error).__name__}", flush=True)  # no content: it can hold names
             self.answer({"error": "The page sent something unexpected. Reload the page."}, 400)
             return
-        if self.path != "/save":
+        if self.path == "/shopping/say":
+            self.reply("text/plain; charset=utf-8", result.encode())
+        elif self.path != "/save":
             self.answer(result)
         elif result is None:
             self.answer({"error": "Changed on another device."}, 409)

@@ -431,7 +431,8 @@ class ServerTest(unittest.TestCase):
 
     def test_other_websites_cannot_save(self):
         evil = {"Origin": "http://evil.example"}
-        for path in ("/save", "/preview", "/city", "/upload", "/calendar", "/forget"):
+        for path in ("/save", "/preview", "/city", "/upload", "/calendar", "/forget",
+                     "/shopping/add", "/shopping/tick", "/shopping/say"):
             self.refused(403, path, server.document(), evil)
         self.save(headers={"Origin": self.base})
 
@@ -1039,7 +1040,8 @@ class ServerTest(unittest.TestCase):
         self.calendar((0, 1, "Holiday"), (3, "180000", "Dinner"))
         self.calendar((1, 1, "Paper"), kind="waste")
         blocks = [self.block("weather"), self.block("trains", stop=STOP), self.block("tests"), self.block("date"),
-                  self.block("countdown", event="Trip", day=DAYS[3]), self.block("waste"), self.block("calendar")]
+                  self.block("countdown", event="Trip", day=DAYS[3]), self.block("waste"), self.block("calendar"),
+                  self.block("shopping")]
         slides = [self.block_slide(*[block | {"id": 1}], number=number + 1, name=f"Slide {number}")
                   for number, block in enumerate(blocks)]
         data = self.school_data(3)
@@ -1082,7 +1084,8 @@ class ServerTest(unittest.TestCase):
         for block, text in ((self.block("weather"), "No weather data"), (self.block("trains"), "Choose a stop"),
                             (self.block("trains", stop=STOP), "No answer from VVS"), (self.block("tests"), "No upcoming tests"),
                             (self.block("countdown"), "Choose a date"), (self.block("waste"), "Add the waste dates"),
-                            (self.block("calendar"), "Add a calendar")):
+                            (self.block("calendar"), "Add a calendar"),
+                            (self.block("shopping"), "Nothing to buy")):
             self.assertIn(text, self.words(self.block_slide(block)))
         self.calendar()
         self.assertIn("Nothing planned", self.words(self.block_slide(self.block("calendar"))))
@@ -1233,6 +1236,69 @@ class ServerTest(unittest.TestCase):
             start = time.monotonic()
             server.get_ready(self.block_slide(*blocks))
         self.assertLess(time.monotonic() - start, 0.5)
+
+    # ---- shopping list
+
+    def say(self, text):
+        headers, body = self.fetch("/shopping/say", {}, json.dumps({"text": text}).encode())
+        self.assertEqual(headers["Content-Type"], "text/plain; charset=utf-8")
+        return body.decode()
+
+    def to_buy(self):
+        return [thing["name"] for thing in json.loads(self.fetch("/shopping/items")[1])["items"]]
+
+    def test_spoken_items_are_split(self):
+        for text, names in (("milk", ["Milk"]), ("Milk, eggs, and bread.", ["Milk", "Eggs", "Bread"]),
+                            ("Milch und Äpfel", ["Milch", "Äpfel"]), ("1,5 Liter Saft, Brot", ["1,5 Liter Saft", "Brot"]),
+                            ("Sand\nbrandy AND candy", ["Sand", "Brandy", "Candy"]), ("milk and Milk", ["Milk"])):
+            with self.subTest(text), closing(server.connect()) as db, db:
+                db.execute("DELETE FROM shopping")
+                db.commit()
+                self.assertEqual(self.say(text), f"Added {', '.join(names)}. {len(names)} to buy.")
+                self.assertEqual(self.to_buy(), names)
+
+    def test_spoken_items_that_are_not_added(self):
+        self.say("milk")
+        self.assertEqual(self.say("MILK"), "Already on the list. 1 to buy.")
+        for text in ("", " . ", ", and "):
+            self.assertEqual(self.say(text), "Nothing was added. I did not hear an item.")
+        self.assertEqual(self.say("eggs, " + "x" * 61), "Nothing was added. The item is too long.")
+        self.assertEqual(self.to_buy(), ["Milk"])
+        server.add_things([f"thing {number}" for number in range(99)])
+        self.assertIn("The list is full", self.say("one more"))
+        self.assertEqual(len(self.to_buy()), 100)
+        number = server.shopping_list()["items"][0]["id"]
+        self.post("/shopping/tick", {"id": number, "bought": True})
+        self.say("tea")
+        self.assertIn("The list is full", self.refused(400, "/shopping/tick", {"id": number, "bought": False}))
+        self.assertEqual((len(self.to_buy()), len(server.shopping_list()["bought"])), (100, 1))
+        self.refused(400, "/shopping/say", {"words": "milk"})
+
+    def test_tick_off_and_put_back(self):
+        items = self.post("/shopping/add", {"name": " salt and  vinegar chips "})["items"]
+        self.assertEqual([thing["name"] for thing in items], ["Salt and vinegar chips"])
+        number = items[0]["id"]
+        after = self.post("/shopping/tick", {"id": number, "bought": True})
+        self.assertEqual(after, {"items": [], "bought": items})
+        self.assertEqual(self.post("/shopping/tick", {"id": number, "bought": False}), {"items": items, "bought": []})
+        self.post("/shopping/tick", {"id": number, "bought": True})
+        again = self.post("/shopping/add", {"name": "salt and vinegar chips"})
+        self.assertEqual((len(again["items"]), again["bought"]), (1, []))  # not on both lists
+        self.post("/shopping/tick", {"id": again["items"][0]["id"], "bought": True})
+        with closing(server.connect()) as db, db:
+            db.execute("UPDATE shopping SET bought = bought - ?", (server.BOUGHT_AGE + 1,))
+        self.assertEqual(server.shopping_list(), {"items": [], "bought": []})
+        self.refused(400, "/shopping/add", {"name": " "})
+
+    def test_shopping_block_shows_what_is_left(self):
+        self.say("milk, eggs, bread")
+        first = server.shopping_list()["items"][0]["id"]
+        self.post("/shopping/tick", {"id": first, "bought": True})
+        words = self.words(self.block_slide(self.block("shopping")))
+        self.assertIn("Eggs", words)
+        self.assertIn("Bread", words)
+        self.assertNotIn("Milk", words)
+        self.assertEqual(json.loads(self.fetch("/state")[1])["shopping"], ["Eggs", "Bread"])
 
     def test_page_knows_the_same_blocks(self):
         page = self.fetch("/")[1].decode()
