@@ -74,10 +74,13 @@ BLOCKS = {  # kind: (styles, first settings)
     "weather": (("now", "today", "days"), {"style": "today"}),
     "trains": (("list", "rows"), {"style": "list", "stop": None, "lines": []} | LIST_LOOK),
     "tests": (("list",), {"style": "list", "kid": 0} | LIST_LOOK),  # kid 0: all
-    "date": (("line", "sheet"), {"style": "line", "week": True}),
+    "date": (("line", "sheet"), {"style": "line", "week": True, "lang": "en"}),
     "countdown": (("big", "line"), {"style": "big", "event": "", "day": ""}),
     "waste": (("next", "list"), {"style": "next", "off": []} | LIST_LOOK),
     "calendar": (("today", "days"), {"style": "days", "off": []} | LIST_LOOK)}
+# the server has no German locale
+GERMAN_DAYS = ("Montag", "Dienstag", "Mittwoch", "Donnerstag", "Freitag", "Samstag", "Sonntag")
+GERMAN_MONTHS = ("Jan.", "Feb.", "März", "Apr.", "Mai", "Juni", "Juli", "Aug.", "Sep.", "Okt.", "Nov.", "Dez.")
 BLOCK_FRAMES = ("none", "box", "top")
 BLOCK_TEXT = {"small": 20, "medium": 26, "large": 34}
 BLOCK_ROOM = {"land": (800, 448), "port": (480, 768)}  # the lines below belong to "Updated" and the battery
@@ -281,7 +284,7 @@ def check_block(data):
     elif kind == "tests":
         checked["kid"] = whole(look["kid"], 0, MAX_ID)
     elif kind == "date":
-        checked["week"] = look["week"] is True
+        checked |= {"week": look["week"] is True, "lang": one_of(look["lang"], ("en", "de"))}
     elif kind == "countdown":
         checked["event"] = clean(look["event"], 40, "The event", empty=True)
         try:
@@ -1635,18 +1638,24 @@ def block_tests(image, draw, w, h, look, kids, tests):
 
 def block_date(image, draw, w, h, look, kids, tests):
     day = date.today()
-    name, month, week = day.strftime("%A"), day.strftime("%B"), f"eek {day.isocalendar().week}"
+    number, week = str(day.day), day.isocalendar().week
+    if look.get("lang") == "de":  # a block from before the choice has no "lang"
+        name, number, month = GERMAN_DAYS[day.weekday()], f"{day.day:02}", f"{GERMAN_MONTHS[day.month - 1]} {day.year}"
+        week, with_week = f"KW {week}", f"{month}, KW {week}"
+    else:
+        name, month = day.strftime("%A"), day.strftime("%B")
+        week, with_week = f"Week {week}", f"{month}, week {week}"
     if look["style"] == "sheet":
         draw.rectangle((0, 0, w - 1, h * 0.24), fill=0)
         say(draw, w / 2, h * 0.12, name, h * 0.16, w - 12, "mm", fill=1)
-        say(draw, w / 2, h * 0.53, str(day.day), h * 0.46, w - 12, "mm")
-        say(draw, w / 2, h * 0.88, f"{month}, w{week}" if look["week"] else month, h * 0.13, w - 12, "mm")
+        say(draw, w / 2, h * 0.53, number, h * 0.46, w - 12, "mm")
+        say(draw, w / 2, h * 0.88, with_week if look["week"] else month, h * 0.13, w - 12, "mm")
         return
     size = min(h * 0.72, 60)
     beside = size * 3.2 if look["week"] else 0
-    say(draw, 0, h / 2, f"{name}, {day.day} {month}", size, w - beside - 8)
+    say(draw, 0, h / 2, f"{name}, {number} {month}", size, w - beside - 8)
     if look["week"]:
-        say(draw, w - 1, h / 2, f"W{week}", size * 0.6, beside, "rm")
+        say(draw, w - 1, h / 2, week, size * 0.6, beside, "rm")
 
 
 def block_countdown(image, draw, w, h, look, kids, tests):

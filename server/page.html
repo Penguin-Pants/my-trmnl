@@ -213,7 +213,7 @@ const BLOCKS = {
   tests: { name: "School tests", help: "The next tests", styles: { list: "List" },
     sizes: [[320, 112], [368, 176], [560, 240]], look: { style: "list", kid: 0, ...LISTED } },
   date: { name: "Date", help: "Weekday, date and week", styles: { line: "One line", sheet: "Calendar sheet" },
-    sizes: [[320, 48], [480, 48], [768, 80]], look: { style: "line", week: true } },
+    sizes: [[320, 48], [480, 48], [768, 80]], look: { style: "line", week: true, lang: "en" } },
   countdown: { name: "Countdown", help: "Days until an event", styles: { big: "Big number", line: "One line" },
     sizes: [[192, 112], [288, 144], [384, 208]], look: { style: "big", event: "", day: "" } },
   waste: { name: "Waste collection", help: "Which bin goes out next", styles: { next: "Next collection", list: "List" },
@@ -756,7 +756,7 @@ function blockPanel(part) {
     + (kind === "tests" ? group("Kids", choice("kid", [["0", "All kids"], ...doc.kids.map(kid => [String(kid.id), esc(kid.name)])], look.kid)) : "")
     + group("Size of the block", `<div class="bar">${sizes}</div>`)
     + ("text" in look && !(kind === "waste" && look.style === "next") ? group("Size of the text", choice("text", Object.entries(TEXTS), look.text)) + flag("head", "Show a heading") : "")
-    + (kind === "date" ? flag("week", "Show the week number") : "")
+    + (kind === "date" ? group("Language", choice("lang", [["en", "English"], ["de", "German"]], look.lang || "en")) + flag("week", "Show the week number") : "")
     + group("Border", choice("frame", Object.entries(FRAMES), look.frame || "none"))
     + `<div class="bar">${button("twin", "Duplicate")}${button("removeItem", "Delete", 'class="bad"')}</div></div>`
     + (kind === "trains" ? stopPanel(look) : kind === "calendar" || kind === "waste" ? calendarPanel(kind, look)
