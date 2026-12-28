@@ -431,7 +431,7 @@ class ServerTest(unittest.TestCase):
 
     def test_other_websites_cannot_save(self):
         evil = {"Origin": "http://evil.example"}
-        for path in ("/save", "/preview", "/city", "/upload"):
+        for path in ("/save", "/preview", "/city", "/upload", "/calendar", "/forget"):
             self.refused(403, path, server.document(), evil)
         self.save(headers={"Origin": self.base})
 
@@ -860,7 +860,7 @@ class ServerTest(unittest.TestCase):
         shown = self.post("/preview", server.document() | {"slide": self.departures_slide()})
         picture = Image.open(io.BytesIO(base64.b64decode(shown["png"]))).convert("1").tobytes()
         self.assertEqual(picture[: 460 * 100], raw[: 460 * 100])  # the footer has the minute
-        self.assertEqual(shown["directions"], [["U91", "Nordstadt", 1], ["U92", "Messe", 1]])
+        self.assertEqual(shown["directions"], {STOP["id"]: [["U91", "Nordstadt", 1], ["U92", "Messe", 1]]})
         self.assertEqual(self.web.call_count, calls)  # one minute is new enough
 
     def test_vvs_failure_keeps_the_old_departures(self):
@@ -1011,6 +1011,214 @@ class ServerTest(unittest.TestCase):
         self.board(ride(5), age=4000)
         server.refresh_boards()
         self.assertEqual(server.stored_board(STOP["id"]), (0, []))
+
+    # ---- small blocks
+
+    def block(self, kind, number=1, land=(16, 16, 384, 224), port=(16, 16, 448, 224), **look):
+        return {"id": number, "kind": kind, "land": list(land), "port": list(port),
+                "look": {"frame": "none"} | server.BLOCKS[kind][1] | look}
+
+    def block_slide(self, *blocks, number=1, **changes):
+        return self.text_slide(number, items=list(blocks)) | changes
+
+    def calendar(self, *events, kind="calendar", name="Family", **source):
+        """Store a calendar with these (days from today, days long or clock time, title)."""
+        lines = []
+        for away, length, title in events:
+            day = (date.today() + timedelta(away)).strftime("%Y%m%d")
+            when = f"DTSTART:{day}T{length}" if isinstance(length, str) else (
+                f"DTSTART;VALUE=DATE:{day}\nDURATION:P{length}D")
+            lines.append(f"BEGIN:VEVENT\n{when}\nSUMMARY:{title}\nEND:VEVENT")
+        text = "\n".join(["BEGIN:VCALENDAR", *lines, "END:VCALENDAR"])
+        if "url" not in source:
+            return self.post("/calendar", {"kind": kind, "name": name, "text": text})["calendars"]
+        with unittest.mock.patch.object(server, "fetch_text", return_value=text):
+            return self.post("/calendar", {"kind": kind, "name": name} | source)["calendars"]
+
+    def test_every_block_comes_back_and_is_the_same_on_the_device(self):
+        self.calendar((0, 1, "Holiday"), (3, "180000", "Dinner"))
+        self.calendar((1, 1, "Paper"), kind="waste")
+        blocks = [self.block("weather"), self.block("trains", stop=STOP), self.block("tests"), self.block("date"),
+                  self.block("countdown", event="Trip", day=DAYS[3]), self.block("waste"), self.block("calendar")]
+        slides = [self.block_slide(*[block | {"id": 1}], number=number + 1, name=f"Slide {number}")
+                  for number, block in enumerate(blocks)]
+        data = self.school_data(3)
+        self.assertEqual(self.save(slides=slides, **data)["slides"], slides)
+        server.refresh_weather()
+        for portrait, size, end in ((False, (800, 480), 46000), (True, (480, 800), 46800)):
+            self.save(portrait=portrait)
+            for slide in slides[1:] + slides[:1]:
+                raw = self.fetch("/image.raw", {"X-Wake": "timer"})[1]
+                seen = Image.frombytes("1", (800, 480), raw)
+                if portrait:
+                    seen = seen.transpose(Image.Transpose.ROTATE_270)
+                shown = Image.open(io.BytesIO(base64.b64decode(
+                    self.post("/preview", data | {"slide": slide, "portrait": portrait})["png"]))).convert("1")
+                self.assertEqual(shown.size, size)
+                self.assertEqual(shown.tobytes()[:end], seen.tobytes()[:end], slide["items"][0]["kind"])
+                self.assertIsNotNone(server.ImageOps.invert(shown.crop((16, 16, 400, 240)).convert("L")).getbbox())
+
+    def test_blocks_stay_inside_their_frame(self):
+        long = "Sehr langer Text " * 3
+        server.store(forecast=json.dumps(server.parse_forecast(FORECAST)), fetched=str(time.time()))
+        self.board(*[ride(number, f"U{number}", long, late=number) for number in range(1, 30)])
+        self.calendar(*[(number // 3, "235900", long) for number in range(40)])
+        self.calendar(*[(number, 1, long) for number in range(40)], kind="waste")
+        data = self.school_data(30, 3, subject="W" * 40)
+        looks = [(kind, {"style": style}) for kind, (styles, _) in server.BLOCKS.items() for style in styles]
+        for size in ((96, 32), (96, 448), (800, 32), (208, 112), (800, 448)):
+            for kind, look in looks:
+                for frame in server.BLOCK_FRAMES:
+                    look |= {"frame": frame, "event": long[:40], "day": "2099-01-01"} | ({"stop": STOP} if kind == "trains" else {})
+                    left, top = (800 - size[0]) // 32 * 16, (448 - size[1]) // 32 * 16
+                    block = self.block(kind, land=(left, top, *size), **look)
+                    slide = server.check_slide(self.block_slide(block), (), server.LANDSCAPE)
+                    image = server.render(slide, **data).crop((0, 0, 800, 460)).convert("L")
+                    box = server.ImageOps.invert(image).getbbox()
+                    self.assertTrue(box and box[0] >= left and box[1] >= top and box[2] <= left + size[0]
+                                    and box[3] <= top + size[1], (kind, look, size, box))
+
+    def test_blocks_without_data_say_so(self):
+        for block, text in ((self.block("weather"), "No weather data"), (self.block("trains"), "Choose a stop"),
+                            (self.block("trains", stop=STOP), "No answer from VVS"), (self.block("tests"), "No upcoming tests"),
+                            (self.block("countdown"), "Choose a date"), (self.block("waste"), "Add the waste dates"),
+                            (self.block("calendar"), "Add a calendar")):
+            self.assertIn(text, self.words(self.block_slide(block)))
+        self.calendar()
+        self.assertIn("Nothing planned", self.words(self.block_slide(self.block("calendar"))))
+        off = [server.list_calendars()[0]["id"]]
+        self.assertIn("Choose a calendar", self.words(self.block_slide(self.block("calendar", off=off))))
+
+    def test_bad_blocks_are_refused(self):
+        good = self.block("date")
+        self.save(slides=[self.block_slide(good | {"land": [704, 416, 96, 32], "port": [384, 736, 96, 32]})])  # on the limits
+        before = server.document()
+        for bad in ([-1, 0, 96, 32], [705, 0, 96, 32], [0, 417, 96, 32], [0, 0, 95, 32], [0, 0, 96, 31], [0, 0, 801, 32],
+                    [0, 0, 96, 449], [16, 0, 785, 32], [0, 0, 96], None, "abcd", [0, 0, 96.0, 32]):
+            self.refused_save(slides=[self.block_slide(good | {"land": bad})])
+        for bad in ([385, 0, 96, 32], [0, 737, 96, 32], [0, 0, 481, 32], [0, 0, 96, 769], None):
+            self.refused_save(slides=[self.block_slide(good | {"port": bad})])
+        for bad in (self.block("date", style="x"), self.block("date", frame="x"), self.block("tests", kid=-1),
+                    self.block("tests", text="huge"), self.block("countdown", event="x" * 41), self.block("countdown", day="soon"),
+                    self.block("calendar", off=["1"]), self.block("trains", stop={"id": "a&b", "name": "x"}),
+                    self.block("trains", stop=""), good | {"kind": "html"}, good | {"kind": []}, good | {"look": None}):
+            self.refused_save(slides=[self.block_slide(bad)])
+        self.refused_save(slides=[self.block_slide(good, name="x" * 41)])
+        self.assertEqual(server.document(), before)
+
+    def test_waste_and_calendar_texts(self):
+        self.calendar((-1, 1, "Over"), (1, 1, "Paper"), (1, 1, "Bio"), (9, 1, "Rest"), kind="waste")
+        self.assertIn("Bio, Paper", self.words(self.block_slide(self.block("waste"))))
+        words = self.words(self.block_slide(self.block("waste", off=["Bio", "Paper"])))
+        self.assertIn("Rest", words)
+        self.assertNotIn("Paper", words)
+        self.calendar((-1, 3, "Trip"), (-1, "235900", "Over"), (0, "235959", "Late"), (14, 1, "Last"), (15, 1, "Too far"))
+        words = self.words(self.block_slide(self.block("calendar", land=(0, 0, 800, 448))))
+        self.assertEqual(words[1:-1], ["Today", "Trip", "Today", "23:59", "Late", server.near_day(date.today() + timedelta(14)), "Last"])
+        words = self.words(self.block_slide(self.block("calendar", style="today")))
+        self.assertEqual(words[:-1], ["Today", "Trip", "23:59", "Late"])
+
+    def test_rows_that_do_not_fit_are_counted(self):
+        self.calendar(*[(number, 1, f"Event {number}") for number in range(5)])
+        def words(height):  # a heading of 41 dots, then rows of 39 dots
+            return self.words(self.block_slide(self.block("calendar", land=(0, 0, 400, height))))
+        self.assertNotIn("+1 more", words(41 + 5 * 39))
+        self.assertIn("+2 more", words(41 + 5 * 39 - 1))
+
+    def test_countdown_texts(self):
+        for away, style, text in ((2, "line", "2 days until Trip"), (1, "line", "1 day until Trip"), (0, "big", "Today: Trip"),
+                                  (-1, "big", "Trip is over"), (12, "big", "12")):
+            block = self.block("countdown", style=style, event="Trip", day=(date.today() + timedelta(away)).isoformat())
+            self.assertIn(text, self.words(self.block_slide(block)))
+
+    def test_tests_block_for_one_kid(self):
+        data = self.school_data(4, 2)
+        slide = self.block_slide(self.block("tests", kid=2))
+        self.assertNotEqual(server.render(slide, **data).tobytes(), self.draw(slide).tobytes())
+        for kid in (0, 1, 2, 99):  # 99: a kid that was deleted on another device
+            server.render(self.block_slide(self.block("tests", kid=kid)), **data)
+
+    def test_calendar_link_stays_secret(self):
+        link = "webcal://calendar.example/private-abc/basic.ics"
+        with unittest.mock.patch("builtins.print") as log:
+            self.calendar((1, 1, "Dentist"), url=link)
+            with unittest.mock.patch.object(server, "fetch_text", side_effect=OSError(link)):
+                message = self.refused(400, "/calendar", {"kind": "calendar", "name": "x", "url": link})
+                with closing(server.connect()) as db, db:
+                    db.execute("UPDATE calendars SET fetched = 0")
+                server.refresh_calendars()
+        state = self.fetch("/state")[1].decode()
+        for text in (message, state, str(log.mock_calls)):
+            self.assertNotIn("private-abc", text)
+        [entry] = json.loads(state)["calendars"]
+        self.assertEqual((entry["name"], entry["link"], entry["failed"]), ("Family", True, True))
+        words = self.words(self.block_slide(self.block("calendar")))
+        self.assertIn("Dentist", words)  # the old events stay, with the day they are from
+        self.assertIn("as of", words[0])
+
+    def test_calendars_are_read_again_when_they_are_old(self):
+        self.calendar((1, 1, "Old"), url="https://calendar.example/a.ics")
+        self.calendar((1, 1, "Paper"), kind="waste", url="https://waste.example/a.ics")
+        self.calendar((1, 1, "From a file"), name="File")
+        with closing(server.connect()) as db, db:
+            db.execute("UPDATE calendars SET fetched = fetched - 1801")
+        day = (date.today() + timedelta(1)).strftime("%Y%m%d")
+        text = f"BEGIN:VCALENDAR\nBEGIN:VEVENT\nDTSTART;VALUE=DATE:{day}\nSUMMARY:New\nEND:VEVENT\nEND:VCALENDAR"
+        with unittest.mock.patch.object(server, "fetch_text", return_value=text) as web:
+            server.refresh_calendars()
+            server.refresh_calendars()
+            web.assert_called_once_with("https://calendar.example/a.ics")
+        titles = [event[3] for kind in ("calendar", "waste") for entry in server.stored_calendars(kind) for event in entry["events"]]
+        self.assertEqual(titles, ["New", "From a file", "Paper"])
+
+    def test_calendars_are_limited_and_removed(self):
+        for link in ("http://calendar.example/a", "file:///etc/passwd", "https://", "https://a b", "https://ä.example", ""):
+            self.assertIn("https://", self.refused(400, "/calendar", {"kind": "calendar", "name": "x", "url": link}))
+        self.assertIn("iCal", self.refused(400, "/calendar", {"kind": "calendar", "name": "x", "text": "<html>"}))
+        self.refused(400, "/calendar", {"kind": "calendar", "name": " ", "text": "BEGIN:VCALENDAR"})
+        self.refused(400, "/calendar", {"kind": "other", "name": "x", "text": "BEGIN:VCALENDAR"})
+        first = self.calendar((1, 1, "Paper"), kind="waste")[0]
+        second = self.calendar((1, 1, "Rest"), kind="waste")
+        self.assertEqual([(entry["bins"], entry["id"] != first["id"]) for entry in second], [(["Rest"], True)])
+        for number in range(server.MAX_CALENDARS - 1):
+            stored = self.calendar(name=f"Calendar {number}")
+        self.assertIn("up to", self.refused(400, "/calendar", {"kind": "calendar", "name": "x", "text": "BEGIN:VCALENDAR"}))
+        left = self.post("/forget", {"id": stored[0]["id"]})["calendars"]
+        self.assertEqual(left, stored[1:])
+        self.refused(400, "/forget", {"id": "1"})
+
+    def test_blocks_get_their_data(self):
+        self.save(slides=[self.text_slide(1), self.block_slide(self.block("weather"), number=2, hidden=True)])
+        server.refresh_weather()
+        self.assertEqual(server.load()["forecast"], "")
+        other = {"id": "de:00000:2", "name": "Musterweg"}
+        self.save(slides=[self.block_slide(self.block("weather"), self.block("trains", 2, stop=STOP), self.block("trains", 3, stop=other))])
+        server.refresh_weather()
+        self.assertTrue(server.load()["forecast"])
+        self.fetch("/image.raw", {"X-Wake": "timer"})
+        for stop in (STOP["id"], other["id"]):
+            self.assertGreater(server.stored_board(stop)[0], 0)
+        shown = self.post("/preview", server.document() | {"slide": server.document()["slides"][0]})
+        self.assertEqual(set(shown["directions"]), {STOP["id"], other["id"]})
+        server.refresh_boards()
+        self.assertGreater(server.stored_board(other["id"])[0], 0)
+
+    def test_slow_stops_share_one_time_limit(self):
+        blocks = [self.block("trains", number, stop={"id": f"stop:{number}", "name": "x"}) for number in range(1, 5)]
+        with unittest.mock.patch.object(server, "VVS_WAIT", 0.2), \
+                unittest.mock.patch.object(server, "refresh_board", side_effect=lambda stop: time.sleep(0.6)):
+            start = time.monotonic()
+            server.get_ready(self.block_slide(*blocks))
+        self.assertLess(time.monotonic() - start, 0.5)
+
+    def test_page_knows_the_same_blocks(self):
+        page = self.fetch("/")[1].decode()
+        blocks = re.search(r"const BLOCKS = \{(.*?)\n\};", page, re.S)[1]
+        self.assertEqual(re.findall(r"^  (\w+): \{ name", blocks, re.M), list(server.BLOCKS))
+        for kind, styles in re.findall(r"^  (\w+): .*?styles: \{(.*?)\}", blocks, re.M):
+            self.assertEqual(tuple(re.findall(r"(\w+): \"", styles)), server.BLOCKS[kind][0])
+        self.assertIn("ROOM = { land: [800, 448], port: [480, 768] }", page)
+        self.assertEqual(server.BLOCK_ROOM, {"land": (800, 448), "port": (480, 768)})
 
     def test_unknown_path_is_404(self):
         for path in ("/nope", "/preview.png?slide=99", "/preview.png?slide=x"):

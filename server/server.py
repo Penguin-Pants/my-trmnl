@@ -14,9 +14,11 @@ from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlsplit
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 
 from PIL import Image, ImageDraw, ImageFont, ImageOps
+
+import ical
 
 PORT = 8080
 DB_PATH = os.environ.get("DB_PATH", "/data/trmnl.db")
@@ -61,6 +63,25 @@ VVS_WAIT = 3  # the device gives up after about 5 seconds
 VVS_SPARE_AGE = 30 * 60  # the spare times, for when VVS does not answer, are never much older than this
 VVS_LATE = 5 * 60  # from then on the slide shows the time of the data
 MAX_DEPARTURES, MAX_DIRECTIONS = 100, 100
+CALENDAR_AGE = {"calendar": 30 * 60, "waste": 12 * 60 * 60}  # seconds between two requests
+CALENDAR_LATE = 24 * 60 * 60  # from then on the block shows the day of the data
+CALENDAR_DAYS = 400  # how far ahead events are kept
+AGENDA_DAYS = 14  # how far ahead the calendar block looks
+MAX_CALENDARS, MAX_CALENDAR = 10, 10 * 1024 * 1024
+# Small blocks on a free slide. "land" and "port" hold their place as [left, top, width, height] in dots.
+LIST_LOOK = {"text": "medium", "head": True}
+BLOCKS = {  # kind: (styles, first settings)
+    "weather": (("now", "today", "days"), {"style": "today"}),
+    "trains": (("list", "rows"), {"style": "list", "stop": None, "lines": []} | LIST_LOOK),
+    "tests": (("list",), {"style": "list", "kid": 0} | LIST_LOOK),  # kid 0: all
+    "date": (("line", "sheet"), {"style": "line", "week": True}),
+    "countdown": (("big", "line"), {"style": "big", "event": "", "day": ""}),
+    "waste": (("next", "list"), {"style": "next", "off": []} | LIST_LOOK),
+    "calendar": (("today", "days"), {"style": "days", "off": []} | LIST_LOOK)}
+BLOCK_FRAMES = ("none", "box", "top")
+BLOCK_TEXT = {"small": 20, "medium": 26, "large": 34}
+BLOCK_ROOM = {"land": (800, 448), "port": (480, 768)}  # the lines below belong to "Updated" and the battery
+BLOCK_LEAST = (96, 32)
 SYMBOLS = "★♥☺☀☁☂❄⚡☾✿♪☕✈☎✉✏✂⌂⚑♛✓✗⚠⚙→←↑↓"  # all are in DejaVu Sans; page.html has the same list
 WEATHER_MAX_AGE = 30 * 60  # about 48 requests a day
 WEATHER_LATE = 2 * 60 * 60  # from then on the slide shows the time of the data
@@ -108,6 +129,9 @@ def connect():
     db.execute("CREATE TABLE IF NOT EXISTS slides (id INTEGER PRIMARY KEY, place INTEGER, data TEXT)")
     db.execute("CREATE TABLE IF NOT EXISTS boards (stop TEXT PRIMARY KEY, fetched REAL, data TEXT)")
     db.execute("CREATE TABLE IF NOT EXISTS tracks (stop TEXT PRIMARY KEY, first TEXT)")  # the track on side 1
+    # the url is a secret: state() never sends it. An uploaded file has none.
+    db.execute("CREATE TABLE IF NOT EXISTS calendars (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT, name TEXT,"
+               " url TEXT, fetched REAL, failed INTEGER, events TEXT)")
     if not db.execute("SELECT 1 FROM settings WHERE key = 'version'").fetchone():
         migrate(db)
     return db
@@ -227,6 +251,8 @@ def screen_size(portrait):
 
 
 def check_item(data, screen):
+    if data["kind"] in BLOCKS:
+        return check_block(data)
     kind = one_of(data["kind"], ("text", "symbol"))
     if kind == "text":
         text = plain(data["text"], MAX_MESSAGE, "The text").replace("\r\n", "\n")
@@ -239,24 +265,59 @@ def check_item(data, screen):
     return item
 
 
+def check_block(data):
+    kind, places = data["kind"], {}
+    styles, first = BLOCKS[kind]
+    look = first | data["look"]
+    for shape, room in BLOCK_ROOM.items():
+        left, top, width, height = data[shape]
+        places[shape] = [whole(left, 0, room[0] - BLOCK_LEAST[0]), whole(top, 0, room[1] - BLOCK_LEAST[1])]
+        places[shape] += [whole(width, BLOCK_LEAST[0], room[0] - left), whole(height, BLOCK_LEAST[1], room[1] - top)]
+    checked = {"style": one_of(look["style"], styles), "frame": one_of(look.get("frame", "none"), BLOCK_FRAMES)}
+    if "text" in first:
+        checked |= {"text": one_of(look["text"], BLOCK_TEXT), "head": look["head"] is True}
+    if kind == "trains":
+        checked |= {"stop": check_named_stop(look["stop"]), "lines": check_lines(look["lines"])}
+    elif kind == "tests":
+        checked["kid"] = whole(look["kid"], 0, MAX_ID)
+    elif kind == "date":
+        checked["week"] = look["week"] is True
+    elif kind == "countdown":
+        checked["event"] = clean(look["event"], 40, "The event", empty=True)
+        try:
+            checked["day"] = date.fromisoformat(look["day"]).isoformat() if look["day"] else ""
+        except ValueError:
+            raise Refused("The countdown has a bad date.") from None
+    elif kind == "calendar":
+        checked["off"] = [whole(number, 1, MAX_ID) for number in look["off"][:100]]
+    elif kind == "waste":
+        checked["off"] = [clean(name, 200, "The bin") for name in look["off"][:100]]
+    return {"id": whole(data["id"], 1, MAX_ID), "kind": kind, **places, "look": checked}
+
+
 def check_departures(look):
     look = DEPARTURES_LOOK | look  # a slide from before the split has no "split" and "sides"
     if not isinstance(look["sides"], list) or len(look["sides"]) != 2:
         raise Refused("The track needs two sides. Reload the page.")
-    stop = look["stop"]
-    if stop is not None:
-        stop = {"id": check_stop(stop["id"]), "name": clean(stop["name"], 100, "The stop name")}
-    if not isinstance(look["lines"], list) or len(look["lines"]) > MAX_DIRECTIONS:
+    return {"view": one_of(look["view"], DEPARTURE_VIEWS), "stop": check_named_stop(look["stop"]),
+            "lines": check_lines(look["lines"]), "split": one_of(look["split"], DEPARTURE_SPLITS),
+            "sides": [clean(name, 40, "The heading", empty=True) for name in look["sides"]]}
+
+
+def check_named_stop(stop):
+    return None if stop is None else {"id": check_stop(stop["id"]), "name": clean(stop["name"], 100, "The stop name")}
+
+
+def check_lines(lines):
+    if not isinstance(lines, list) or len(lines) > MAX_DIRECTIONS:
         raise Refused("There are too many directions.")
     lines = [{"line": clean(entry["line"], 10, "The line"), "to": clean(entry["to"], 100, "The direction"),
               "text": clean(entry["text"], 60, "The direction text", empty=True), "show": entry["show"] is True,
               "side": whole(entry.get("side", 0), 0, 2)}  # 0: the side that the track of the train tells
-             for entry in look["lines"]]
+             for entry in lines]
     if len({(entry["line"], entry["to"]) for entry in lines}) != len(lines):
         raise Refused("The page sent the same direction twice. Reload the page.")
-    return {"view": one_of(look["view"], DEPARTURE_VIEWS), "stop": stop, "lines": lines,
-            "split": one_of(look["split"], DEPARTURE_SPLITS),
-            "sides": [clean(name, 40, "The heading", empty=True) for name in look["sides"]]}
+    return lines
 
 
 def check_stop(number):
@@ -286,9 +347,11 @@ def check_slide(data, photos, screen):
         if photo is not None and (type(photo) is not int or photo not in photos):
             raise Refused("A photo is no longer on the server. Remove it from the slide or upload it again.")
         if not isinstance(data["items"], list) or len(data["items"]) > MAX_ITEMS:
-            raise Refused(f"A slide can have up to {MAX_ITEMS} texts and symbols.")
-        return slide | {"photo": photo, "crop": whole(data["crop"], 0, 100),
-                        "items": unique([check_item(item, screen) for item in data["items"]])}
+            raise Refused(f"A slide can have up to {MAX_ITEMS} blocks, texts and symbols.")
+        name = clean(data.get("name", ""), 40, "The name of the slide", empty=True)
+        return slide | ({"name": name} if name else {}) | {
+            "photo": photo, "crop": whole(data["crop"], 0, 100),
+            "items": unique([check_item(item, screen) for item in data["items"]])}
     look = data["look"]
     if kind == "departures":
         return slide | {"look": check_departures(look)}
@@ -387,7 +450,8 @@ def state():
     battery = float(settings["battery"] or 0)
     return document() | {"photos": sizes, "next": select(True)[0]["id"], "city": settings["city"],
                          "place": settings["place"], "fetched": settings["fetched"], "seen": settings["seen"],
-                         "battery": battery, "low": 0 < battery < LOW_BATTERY_VOLTS}
+                         "battery": battery, "low": 0 < battery < LOW_BATTERY_VOLTS,
+                         "calendars": list_calendars()}
 
 
 def picture_path(number):
@@ -568,11 +632,16 @@ def stored_forecast(settings):
     return forecast if "hours" in forecast else None
 
 
+def shows(slide, kind):
+    """True for the full page and for a slide with such a block."""
+    return slide["type"] == kind or any(item["kind"] == kind for item in slide.get("items", []))
+
+
 def refresh_weather():
     """Fetch a new forecast if the stored one is old. On failure the old one stays."""
     with weather_lock:
         settings = load()
-        if not any(slide["type"] == "weather" and not slide["hidden"] for slide in document()["slides"]):
+        if not any(shows(slide, "weather") and not slide["hidden"] for slide in document()["slides"]):
             return
         if stored_forecast(settings) and time.time() - float(settings["fetched"]) < WEATHER_MAX_AGE:
             return
@@ -664,35 +733,126 @@ def refresh_board(stop, age=VVS_FRESH):
                 db.execute("INSERT OR IGNORE INTO tracks VALUES (?, ?)", (stop, first))
 
 
-def stop_of(slide):
-    return slide["type"] == "departures" and slide["look"]["stop"] and slide["look"]["stop"]["id"]
+def stops_of(slide):
+    """The stops of a departures page, or of the train blocks on a free slide."""
+    looks = [slide["look"]] if slide["type"] == "departures" else [
+        item["look"] for item in slide.get("items", []) if item["kind"] == "trains"]
+    return {look["stop"]["id"] for look in looks if look["stop"]}
 
 
 def get_ready(slide):
     """Get new departures for a slide that is about to be shown, but never let the device wait too long."""
-    if stop_of(slide):
-        worker = threading.Thread(target=refresh_board, args=(stop_of(slide),), daemon=True)
+    workers = [threading.Thread(target=refresh_board, args=(stop,), daemon=True) for stop in stops_of(slide)]
+    for worker in workers:
         worker.start()
-        worker.join(VVS_WAIT)  # a late answer is stored for the next time
+    end = time.monotonic() + VVS_WAIT
+    for worker in workers:
+        worker.join(max(0, end - time.monotonic()))  # a late answer is stored for the next time
 
 
 def refresh_boards():
     """Keep spare departures for when VVS does not answer, and forget the stops that no slide uses."""
     slides = document()["slides"]
-    used = {stop_of(slide) for slide in slides if stop_of(slide)}
+    used = {stop for slide in slides for stop in stops_of(slide)}
     with closing(connect()) as db, db:
         for stop, in db.execute("SELECT stop FROM boards WHERE fetched < ?", (time.time() - 3600,)).fetchall():
             if stop not in used:
                 db.execute("DELETE FROM boards WHERE stop = ?", (stop,))
                 db.execute("DELETE FROM tracks WHERE stop = ?", (stop,))
-    for stop in {stop_of(slide) for slide in slides if stop_of(slide) and not slide["hidden"]}:
+    for stop in {stop for slide in slides if not slide["hidden"] for stop in stops_of(slide)}:
         refresh_board(stop, VVS_SPARE_AGE)
+
+
+def fetch_text(url):
+    # some calendar servers refuse the name that Python sends
+    with urlopen(Request(url, headers={"User-Agent": "calendar-reader/1.0"}), timeout=10) as answer:
+        data = answer.read(MAX_CALENDAR + 1)
+    if len(data) > MAX_CALENDAR:
+        raise ValueError("too large")
+    return data.decode("utf-8-sig", "replace")
+
+
+def calendar_events(text):
+    today = date.today()
+    return json.dumps(ical.read_events(text, today - timedelta(days=1), today + timedelta(days=CALENDAR_DAYS)))
+
+
+def add_calendar(data):
+    """Store a calendar by its link, or the text of a file. New waste dates replace the old ones."""
+    kind, url = one_of(data["kind"], CALENDAR_AGE), ""
+    name = clean(data["name"], 30, "The name") if kind == "calendar" else "Waste collection"
+    if "text" in data:
+        text = plain(data["text"], MAX_BODY, "The file")
+    else:
+        url = re.sub(r"^webcals?://", "https://", plain(data["url"], 2000, "The link").strip(), flags=re.I)
+        if not re.fullmatch(r"https://[!-~]+", url, re.I):
+            raise Refused("The link must start with https:// or webcal://.")
+        try:
+            text = fetch_text(url)
+        except (OSError, ValueError, HTTPException) as error:
+            print(f"calendar: {type(error).__name__}", flush=True)  # no address: it is a secret
+            raise Refused("The link did not answer. Check it and try again.") from None
+    try:
+        events = calendar_events(text)
+    except ValueError:
+        raise Refused("This is not a calendar in the iCal format.") from None
+    with closing(connect()) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        if kind == "waste":
+            db.execute("DELETE FROM calendars WHERE kind = 'waste'")
+        elif db.execute("SELECT count(*) FROM calendars").fetchone()[0] >= MAX_CALENDARS:
+            raise Refused(f"You can add up to {MAX_CALENDARS} calendars.")
+        db.execute("INSERT INTO calendars (kind, name, url, fetched, failed, events) VALUES (?, ?, ?, ?, 0, ?)",
+                   (kind, name, url, time.time(), events))
+    return {"calendars": list_calendars()}
+
+
+def remove_calendar(data):
+    with closing(connect()) as db, db:
+        db.execute("DELETE FROM calendars WHERE id = ?", (whole(data["id"], 1, MAX_ID),))
+    return {"calendars": list_calendars()}
+
+
+def stored_calendars(kind):
+    with closing(connect()) as db:
+        rows = db.execute("SELECT id, name, url != '', fetched, failed, events FROM calendars WHERE kind = ? ORDER BY id",
+                          (kind,)).fetchall()
+    fields = ("id", "name", "link", "fetched", "failed", "events")
+    return [dict(zip(fields, row)) | {"events": json.loads(row[-1])} for row in rows]
+
+
+def list_calendars():
+    """What the page may know: never the link."""
+    today = date.today().isoformat()
+    return [{"id": entry["id"], "kind": kind, "name": entry["name"], "link": bool(entry["link"]),
+             "fetched": datetime.fromtimestamp(entry["fetched"]).strftime("%d.%m.%Y %H:%M"), "failed": bool(entry["failed"]),
+             "last": max((event[0][:10] for event in entry["events"]), default=""),
+             "bins": sorted({title for start, _, _, title in entry["events"] if start[:10] >= today}) if kind == "waste" else []}
+            for kind in CALENDAR_AGE for entry in stored_calendars(kind)]
+
+
+def refresh_calendars():
+    """Read the calendars again that have a link. On failure the old events stay."""
+    with closing(connect()) as db:
+        rows = db.execute("SELECT id, kind, url, fetched FROM calendars WHERE url != ''").fetchall()
+    for number, kind, url, fetched in rows:
+        if time.time() - fetched < CALENDAR_AGE[kind]:
+            continue
+        try:
+            events = calendar_events(fetch_text(url))
+        except (OSError, ValueError, HTTPException) as error:
+            print(f"calendar: {type(error).__name__}", flush=True)  # no address: it is a secret
+            with closing(connect()) as db, db:
+                db.execute("UPDATE calendars SET failed = 1 WHERE id = ?", (number,))
+            continue
+        with closing(connect()) as db, db:
+            db.execute("UPDATE calendars SET fetched = ?, failed = 0, events = ? WHERE id = ?", (time.time(), events, number))
 
 
 def background_work():
     # in the background, so the device never waits for the internet
     while True:
-        for job in (refresh_weather, refresh_boards, remove_unused_pictures):
+        for job in (refresh_weather, refresh_boards, refresh_calendars, remove_unused_pictures):
             try:
                 job()
             except Exception as error:  # the thread must survive, for example a locked database
@@ -823,6 +983,19 @@ def icon_mask(kind, size):
     return big.resize((side, side), Image.Resampling.LANCZOS).point(lambda value: 255 if value > 127 else 0, "1")
 
 
+def weather_now(settings):
+    """(forecast, time in the city, days from today on). There are no days without a usable forecast."""
+    forecast = stored_forecast(settings)
+    if not forecast or time.time() - float(settings["fetched"]) >= WEATHER_EXPIRED:
+        return forecast, None, []
+    now = datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(seconds=forecast["offset"])
+    return forecast, now, upcoming(forecast, now.date().isoformat())
+
+
+def wind_speed(forecast):
+    return "?" if forecast["wind"] is None else f"{round(forecast['wind'])} km/h"
+
+
 def draw_weather(image, draw, settings, look):
     portrait = image.size == PORTRAIT
     middle, full = image.width // 2, image.width - 32
@@ -837,11 +1010,7 @@ def draw_weather(image, draw, settings, look):
     def rule(x, y, width, height=1):
         draw.rectangle((x, y, x + width - 1, y + height - 1), fill=0)
 
-    forecast = stored_forecast(settings)
-    days = []
-    if forecast and time.time() - float(settings["fetched"]) < WEATHER_EXPIRED:
-        now = datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(seconds=forecast["offset"])  # in the city
-        days = upcoming(forecast, now.date().isoformat())
+    forecast, now, days = weather_now(settings)
     if not days:
         write(middle, 40, settings["city"], 48)
         write(middle, 220, "No weather data", 48)
@@ -852,7 +1021,7 @@ def draw_weather(image, draw, settings, look):
     today = days[0]
     values = {"feels": ("Feels like", degrees(forecast["feels"])),
               "rain": ("Rain", percent(today[4])),
-              "wind": ("Wind", "?" if forecast["wind"] is None else f"{round(forecast['wind'])} km/h"),
+              "wind": ("Wind", wind_speed(forecast)),
               "sun": ("Sun", f"{(today[5] or '')[11:16] or '?'} – {(today[6] or '')[11:16] or '?'}")}
     facts = [("Today", f"{degrees(today[2])} / {degrees(today[3])}")]
     facts += [values[name] for name in WEATHER_FACTS if name in look["show"]]
@@ -1174,24 +1343,45 @@ def side_of(track, first):
     return 1 if track in ("", first) else 2
 
 
+def clock(planned, expected):
+    late = round((expected - planned) / 60)
+    return datetime.fromtimestamp(planned).strftime("%H:%M"), f"{late:+d}" if late else ""
+
+
+def as_of(fetched):
+    return datetime.fromtimestamp(fetched).strftime("as of %H:%M" if time.time() - fetched < 12 * 3600 else "as of %d.%m. %H:%M")
+
+
+def wanted_departures(look):
+    """(time of the answer, [(planned, expected, line, text, side the person chose, track)])"""
+    fetched, departures = stored_board(look["stop"]["id"])
+    now, own, wanted = time.time(), {(entry["line"], entry["to"]): entry for entry in look["lines"]}, []
+    for planned, expected, line, to, track in departures:
+        entry = own.get((line, to), {"show": True, "text": ""})
+        if expected >= now - 30 and entry["show"]:
+            wanted.append((planned, expected, line, entry["text"] or to, entry.get("side"), track))
+    return fetched, wanted
+
+
+def by_direction(coming):
+    """One row for each direction: ((line, text), its departures)."""
+    groups = {}
+    for planned, expected, line, text in coming:  # the same text for two directions puts them in one row
+        groups.setdefault((line, text), []).append((planned, expected))
+    return sorted(groups.items(), key=lambda row: (line_order(row[0][0]), row[0][1]))
+
+
 def draw_departures(draw, look, screen):
     portrait, right = screen == PORTRAIT, screen[0] - 16
     if not look["stop"]:
         draw.text((screen[0] // 2, 220), "Choose a stop", font=load_font(48), fill=0, anchor="mm")
         return
-    fetched, departures = stored_board(look["stop"]["id"])
-    now, own = time.time(), {(entry["line"], entry["to"]): entry for entry in look["lines"]}
+    fetched, departures = wanted_departures(look)
     split, first = look.get("split", ""), first_track(look["stop"]["id"])
     sides = [[], []]
-    for planned, expected, line, to, track in departures:
-        entry = own.get((line, to), {"show": True, "text": ""})
-        if expected >= now - 30 and entry["show"]:
-            side = (entry.get("side") or side_of(track, first)) if split else 1
-            sides[side - 1].append((planned, expected, line, entry["text"] or to))
-
-    def clock(planned, expected):
-        late = round((expected - planned) / 60)
-        return datetime.fromtimestamp(planned).strftime("%H:%M"), f"{late:+d}" if late else ""
+    for *departure, chosen, track in departures:
+        side = (chosen or side_of(track, first)) if split else 1
+        sides[side - 1].append(tuple(departure))
 
     def badge(y, x, line):
         draw.rounded_rectangle((x, y - 17, x + 66, y + 17), 6, fill=0)
@@ -1212,21 +1402,13 @@ def draw_departures(draw, look, screen):
         return 64 + below
 
     remarks = []
-    if fetched and now - fetched > VVS_LATE:
-        remarks.append(datetime.fromtimestamp(fetched).strftime("as of %H:%M" if now - fetched < 12 * 3600
-                                                                else "as of %d.%m. %H:%M"))
+    if fetched and time.time() - fetched > VVS_LATE:
+        remarks.append(as_of(fetched))
     if not any(sides):
         header(remarks)
         text = "No departures found" if fetched else "No answer from VVS"
         draw.text((screen[0] // 2, 220), text, font=fitted(text, 40, screen[0] - 32), fill=0, anchor="mm")
         return
-
-    def rows_of(coming):
-        """One row for each direction: ((line, text), its departures)."""
-        groups = {}
-        for planned, expected, line, text in coming:  # the same text for two directions puts them in one row
-            groups.setdefault((line, text), []).append((planned, expected))
-        return sorted(groups.items(), key=lambda row: (line_order(row[0][0]), row[0][1]))
 
     def draw_row(left, width, top, height, row):
         (line, text), times = row
@@ -1255,7 +1437,7 @@ def draw_departures(draw, look, screen):
 
     rows = look["view"] == "rows"
     draw_entry, least, most = (draw_row, 66, 96) if rows else (draw_departure, 48, 48)
-    sections = [rows_of(coming) if rows else coming for coming in (sides if split else sides[:1])]
+    sections = [by_direction(coming) if rows else coming for coming in (sides if split else sides[:1])]
     beside, band = split == "beside" and not portrait, 34 if split else 0  # portrait has no room for two columns
 
     def plan(start):
@@ -1314,6 +1496,9 @@ def symbol_font(symbol, size):
 
 def item_box(item, screen):
     """(centre x, centre y, width, height), moved so that all of it is on the screen."""
+    if item["kind"] in BLOCKS:
+        left, top, width, height = item["port" if screen == PORTRAIT else "land"]
+        return left + width / 2, top + height / 2, width, height
     if item["kind"] == "symbol":
         width = height = SIZES[item["size"]] * 5 // 4
     else:
@@ -1325,13 +1510,254 @@ def item_box(item, screen):
     return x, y, width, height
 
 
-def draw_free(image, draw, slide):
+def say(draw, x, y, text, size, width, anchor="lm", fill=0, same_size=False):
+    """One line of text that gets smaller, or is only cut, to fit the width."""
+    size, width = max(12, round(size)), max(1, width)
+    font = load_font(size) if same_size else fitted(text, size, width)
+    draw.text((x, y), shortened(text, font, width), font=font, fill=fill, anchor=anchor)
+
+
+def block_rows(draw, w, h, look, title, entries, draw_entry, empty, count_rest=True):
+    """A heading and as many rows as fit. The text keeps one size, so the rows look the same."""
+    size = BLOCK_TEXT[look["text"]]
+    step, top = size * 3 // 2, 0
+    if look["head"]:
+        say(draw, 0, step // 2, title, size, w)
+        draw.rectangle((0, step, w - 1, step), fill=0)
+        top = step + 2
+    room = max(0, (h - top) // step)
+    if not entries:
+        say(draw, 0, top + step // 2, empty, size, w)
+        return
+    rest = count_rest and len(entries) > room > 1
+    for number, entry in enumerate(entries[:room - rest]):
+        draw_entry(entry, top + number * step + step // 2, size)
+    if rest:
+        say(draw, 0, top + (room - 1) * step + step // 2, f"+{len(entries) - room + 1} more", max(16, size * 3 // 4), w)
+
+
+def near_day(day):
+    away = (day - date.today()).days
+    return {0: "Today", 1: "Tomorrow"}.get(away) or day.strftime("%a %d.%m.")
+
+
+def block_weather(image, draw, w, h, look, kids, tests):
+    settings = load()
+    forecast, _, days = weather_now(settings)
+
+    def icon(code, is_day, x, y, size):
+        mask = icon_mask(icon_kind(code, is_day), max(16, round(size / 1.2)))
+        image.paste(0, (round(x - mask.width / 2), round(y - mask.height / 2)), mask)
+
+    if not days:
+        say(draw, 0, h / 2, "No weather data", 26, w)
+        return
+    if look["style"] == "days":
+        third = w / 3
+        for number, day in enumerate(days[1:4]):
+            x, size = (number + 0.5) * third, min(h * 0.19, w / 17)
+            say(draw, x, h * 0.13, date.fromisoformat(day[0]).strftime("%a %d.%m."), size, third - 6, "mm")
+            icon(day[1], 1, x, h * 0.5, min(h * 0.52, third * 0.83))
+            say(draw, x, h * 0.87, f"{degrees(day[2])} / {degrees(day[3])}", size, third - 6, "mm")
+        return
+    part = w if look["style"] == "now" else w * 0.54
+    side = min(h, part / 2)
+    icon(forecast["code"], forecast["is_day"], side / 2, h / 2, side)
+    say(draw, side + 8, h * 0.38, degrees(forecast["now"]), min(h * 0.55, part * 0.34), part - side - 8)
+    late = time.time() - float(settings["fetched"]) > WEATHER_LATE
+    say(draw, side + 8, h * 0.8, f"as of {forecast['time'][11:16]}" if late else condition(forecast["code"]),
+        max(16, h * 0.15), part - side - 12)
+    if look["style"] == "today":
+        left, third = round(part + 8), h / 3
+        facts = (("Today", f"{degrees(days[0][2])} / {degrees(days[0][3])}"), ("Rain", percent(days[0][4])),
+                 ("Wind", wind_speed(forecast)))
+        for number, (name, value) in enumerate(facts):
+            y = (number + 0.5) * third
+            say(draw, left, y, name, min(24, h * 0.17), (w - left) * 0.38)
+            say(draw, w - 1, y, value, min(24, h * 0.17), (w - left) * 0.6, "rm")
+            if number:
+                draw.line((left, round(number * third), w - 1, round(number * third)), fill=0)
+
+
+def block_trains(image, draw, w, h, look, kids, tests):
+    if not look["stop"]:
+        say(draw, 0, h / 2, "Choose a stop", 26, w)
+        return
+    fetched, departures = wanted_departures(look)
+    coming, title = [entry[:4] for entry in departures], look["stop"]["name"]
+    if fetched and time.time() - fetched > VVS_LATE:
+        title += f" ({as_of(fetched)})"
+
+    def badge(x, y, line, size):
+        """Returns where the text after it starts."""
+        wide = round(size * 2.3)
+        draw.rounded_rectangle((x, y - size * 0.62, x + wide, y + size * 0.62), 5, fill=0)
+        say(draw, x + wide / 2, y + 1, line, size * 0.85, wide - 6, "mm", fill=1)
+        return x + wide + 10
+
+    def time_at(x, y, planned, expected, size):
+        text, late = clock(planned, expected)
+        say(draw, x, y, text, size, w, same_size=True)
+        say(draw, x + size * 2.9, y + 1, late, size * 0.65, size * 1.2, same_size=True)
+
+    def one(entry, y, size):
+        planned, expected, line, text = entry
+        time_at(0, y, planned, expected, size)
+        start = badge(round(size * 4), y, line, size)
+        say(draw, start, y, text, size, w - start, same_size=True)
+
+    def direction(entry, y, size):
+        (line, text), times = entry
+        count, start = 3 if w > size * 18 else 2, badge(0, y, line, size)
+        for number, (planned, expected) in enumerate(times[:count]):
+            time_at(w - size * 4 * (count - number), y, planned, expected, size)
+        say(draw, start, y, text, size, w - size * 4 * count - start - 8, same_size=True)
+
+    empty = "No departures found" if fetched else "No answer from VVS"
+    if look["style"] == "rows":
+        block_rows(draw, w, h, look, title, by_direction(coming), direction, empty)
+    else:
+        block_rows(draw, w, h, look, title, coming, one, empty, count_rest=False)
+
+
+def block_tests(image, draw, w, h, look, kids, tests):
+    names = {kid["id"]: kid["name"] for kid in kids}
+    only = names.get(look["kid"])
+
+    def row(test, y, size):
+        say(draw, 0, y, near_day(date.fromisoformat(test["date"])), size, w, same_size=True)
+        text = test["subject"] if look["kid"] else f"{names[test['kid']]}: {test['subject']}"
+        say(draw, size * 6.1, y, text, size, w - size * 6.1, same_size=True)
+
+    coming = [test for test in upcoming_tests(tests) if look["kid"] in (0, test["kid"])]
+    block_rows(draw, w, h, look, f"Tests: {only}" if only else "School tests", coming, row, "No upcoming tests")
+
+
+def block_date(image, draw, w, h, look, kids, tests):
+    day = date.today()
+    name, month, week = day.strftime("%A"), day.strftime("%B"), f"eek {day.isocalendar().week}"
+    if look["style"] == "sheet":
+        draw.rectangle((0, 0, w - 1, h * 0.24), fill=0)
+        say(draw, w / 2, h * 0.12, name, h * 0.16, w - 12, "mm", fill=1)
+        say(draw, w / 2, h * 0.53, str(day.day), h * 0.46, w - 12, "mm")
+        say(draw, w / 2, h * 0.88, f"{month}, w{week}" if look["week"] else month, h * 0.13, w - 12, "mm")
+        return
+    size = min(h * 0.72, 60)
+    beside = size * 3.2 if look["week"] else 0
+    say(draw, 0, h / 2, f"{name}, {day.day} {month}", size, w - beside - 8)
+    if look["week"]:
+        say(draw, w - 1, h / 2, f"W{week}", size * 0.6, beside, "rm")
+
+
+def block_countdown(image, draw, w, h, look, kids, tests):
+    event = look["event"] or "the event"
+    if not look["day"]:
+        say(draw, 0, h / 2, "Choose a date", 26, w)
+        return
+    left = (date.fromisoformat(look["day"]) - date.today()).days
+    unit = "day" if left == 1 else "days"
+    if look["style"] == "line" or left <= 0:
+        text = f"{left} {unit} until {event}" if left > 0 else f"{event} is over" if left else f"Today: {event}"
+        say(draw, 0, h / 2, text[0].upper() + text[1:], min(h * 0.6, 44), w)
+        return
+    font = fitted(str(left), max(12, round(h * 0.74)), w * 0.42)
+    draw.text((0, h * 0.47), str(left), font=font, fill=0, anchor="lm")
+    start = width_of(str(left), font) + 14
+    say(draw, start, h * 0.32, f"{unit} until", min(28, h * 0.24), w - start)
+    say(draw, start, h * 0.64, event, min(40, h * 0.32), w - start)
+
+
+def late_calendars(calendars):
+    """The remark for the heading if a calendar with a link has not answered for a long time."""
+    times = [entry["fetched"] for entry in calendars if entry["link"]]
+    return f" ({as_of(min(times))})" if times and time.time() - min(times) > CALENDAR_LATE else ""
+
+
+def agenda(calendars, last):
+    """(day, time or "", title) of the events that are not over. One that began earlier counts for today."""
+    now, today, entries = datetime.now(), date.today(), []
+    for start, end, whole_day, title in (event for entry in calendars for event in entry["events"]):
+        begin = date.fromisoformat(start[:10])
+        over = date.fromisoformat(end) <= today if whole_day else datetime.fromisoformat(max(start, end)) < now
+        if not over and begin <= last:
+            entries.append((max(begin, today), "" if whole_day or begin < today else start[11:16], title))
+    return sorted(entries)
+
+
+def block_waste(image, draw, w, h, look, kids, tests):
+    calendars = stored_calendars("waste")
+    entries = [(day, title) for day, _, title in agenda(calendars, date.max) if title not in look["off"]]
+    empty = "No dates left" if calendars else "Add the waste dates"
+    if look["style"] == "list":
+        def row(entry, y, size):
+            say(draw, 0, y, near_day(entry[0]), size, w, same_size=True)
+            say(draw, size * 6.1, y, entry[1], size, w - size * 6.1, same_size=True)
+        block_rows(draw, w, h, look, "Waste collection" + late_calendars(calendars), entries, row, empty, count_rest=False)
+        return
+    if not entries:
+        say(draw, 0, h / 2, empty, 26, w)
+        return
+    day = entries[0][0]
+    s = min(h * 0.82, 100)
+    x, y, pen = s * 0.1, (h - s) / 2, max(2, round(s / 20))
+    draw.rectangle((x + s * 0.1, y + s * 0.26, x + s * 0.66, y + s * 0.86), outline=0, width=pen)
+    draw.rectangle((x, y + s * 0.12, x + s * 0.76, y + s * 0.22), fill=0)
+    draw.rectangle((x + s * 0.27, y, x + s * 0.49, y + s * 0.1), fill=0)
+    for wheel in (0.2, 0.56):
+        draw.ellipse((x + s * (wheel - 0.08), y + s * 0.84, x + s * (wheel + 0.08), y + s), fill=0)
+    bins = ", ".join(dict.fromkeys(title for other, title in entries if other == day))
+    say(draw, s + 10, h * 0.32, bins, min(40, h * 0.42), w - s - 10)
+    say(draw, s + 10, h * 0.74, near_day(day) + late_calendars(calendars), min(28, h * 0.32), w - s - 10)
+
+
+def block_calendar(image, draw, w, h, look, kids, tests):
+    every = stored_calendars("calendar")
+    calendars, only_today = [entry for entry in every if entry["id"] not in look["off"]], look["style"] == "today"
+
+    def row(entry, y, size):
+        day, clock_time, title = entry
+        x = 0
+        if not only_today:
+            say(draw, 0, y, near_day(day), size, w, same_size=True)
+            x = size * 6.1
+        if clock_time:
+            say(draw, x, y, clock_time, size, w, same_size=True)
+            x += size * 3.2
+        say(draw, x, y, title, size, w - x, same_size=True)
+
+    entries = agenda(calendars, date.today() + timedelta(days=0 if only_today else AGENDA_DAYS))
+    block_rows(draw, w, h, look, ("Today" if only_today else "Family calendar") + late_calendars(calendars), entries, row,
+               "Nothing planned" if calendars else "Choose a calendar" if every else "Add a calendar")
+
+
+def draw_block(item, size, kids, tests):
+    """A block as a picture of its own, so nothing can reach over its edge."""
+    image, look = Image.new("1", size, 1), item["look"]
+    draw, (w, h) = ImageDraw.Draw(image), size
+    side = 12 if look["frame"] == "box" else 0
+    top = 6 if look["frame"] == "top" else min(side, h // 6)
+    inner = Image.new("1", (w - 2 * side, h - top - (top if side else 0)), 1)
+    paint = {"weather": block_weather, "trains": block_trains, "tests": block_tests, "date": block_date,
+             "countdown": block_countdown, "waste": block_waste, "calendar": block_calendar}[item["kind"]]
+    paint(inner, ImageDraw.Draw(inner), *inner.size, look, kids, tests)
+    image.paste(inner, (side, top))
+    if side:
+        draw.rectangle((0, 0, w - 1, h - 1), outline=0, width=2)
+    elif top:
+        draw.rectangle((0, 0, w - 1, 1), fill=0)
+    return image
+
+
+def draw_free(image, draw, slide, kids, tests):
     if slide["photo"] and picture_path(slide["photo"]).exists():  # a lost file must not stop the device
         centre = slide["crop"] / 100  # only the longer side is cropped
         with Image.open(picture_path(slide["photo"])) as stored:
             image.paste(ImageOps.fit(stored, image.size, centering=(centre, centre)).convert("1"))  # dithered
     for item in slide["items"]:
         x, y, width, height = item_box(item, image.size)
+        if item["kind"] in BLOCKS:
+            image.paste(draw_block(item, (width, height), kids, tests), (round(x - width / 2), round(y - height / 2)))
+            continue
         if slide["photo"] and item["text"].strip():
             draw.rectangle((x - width / 2, y - height / 2, x + width / 2, y + height / 2), fill=1)  # readable
         if item["kind"] == "symbol":
@@ -1383,7 +1809,7 @@ def render(slide, kids, tests, portrait=False):
     elif slide["type"] == "departures":
         draw_departures(draw, slide["look"], screen)
     else:
-        draw_free(image, draw, slide)
+        draw_free(image, draw, slide, kids, tests)
 
     small = load_font(12)
     updated = datetime.now().strftime("Updated %d.%m.%Y %H:%M")
@@ -1414,7 +1840,7 @@ def preview(data):
     boxes = {key: (x + width / 2, y + height / 2, width, height) for key, (box, _) in parts.items() if box
              for x, y, width, height in [box]}
     return {"png": base64.b64encode(to_png(render(slide, kids, tests, portrait))).decode(),
-            "directions": directions(stored_board(stop_of(slide))[1], first_track(stop_of(slide))) if stop_of(slide) else [],
+            "directions": {stop: directions(stored_board(stop)[1], first_track(stop)) for stop in stops_of(slide)},
             "moves": {key: move for key, (_, move) in parts.items()},
             "boxes": boxes | {item["id"]: item_box(item, screen) for item in slide.get("items", [])}}
 
@@ -1507,7 +1933,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(404)
 
     def do_POST(self):
-        actions = {"/save": save, "/preview": preview, "/city": set_city, "/stops": find_stops, "/upload": add_picture}
+        actions = {"/save": save, "/preview": preview, "/city": set_city, "/stops": find_stops, "/upload": add_picture,
+                   "/calendar": add_calendar, "/forget": remove_calendar}
         if self.path not in actions:
             self.answer({"error": "Unknown address."}, 404)
             return
