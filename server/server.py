@@ -52,9 +52,9 @@ KID_WIDTH = 240  # a table that is moved to the right gets narrower, but not mor
 WEATHER_VIEWS = ("full", "hours", "simple")
 WEATHER_FACTS = ("feels", "rain", "wind", "sun")
 WEATHER_LOOK = {"view": "full", "show": list(WEATHER_FACTS)}
-DEPARTURE_VIEWS = ("rows", "list")
+DEPARTURE_VIEWS = ("rows", "list", "badges")
 DEPARTURE_SPLITS = ("", "below", "beside")
-DEPARTURES_LOOK = {"view": "rows", "stop": None, "lines": [], "split": "",
+DEPARTURES_LOOK = {"view": "rows", "stop": None, "lines": [], "clock": False, "split": "",
                    "sides": ["Towards Hauptbahnhof", "Away from Hauptbahnhof"]}
 VVS = "https://www3.vvs.de/mngvvs/"  # the VVS timetable service, no key needed
 VVS_FRESH = 60  # a newer answer is not asked for again
@@ -72,13 +72,13 @@ MAX_CALENDARS, MAX_CALENDAR = 10, 10 * 1024 * 1024
 LIST_LOOK = {"text": "medium", "head": True}
 BLOCKS = {  # kind: (styles, first settings)
     "weather": (("now", "today", "days"), {"style": "today"}),
-    "trains": (("list", "rows"), {"style": "list", "stop": None, "lines": []} | LIST_LOOK),
+    "trains": (("list", "rows", "badges"), {"style": "list", "stop": None, "lines": [], "clock": False} | LIST_LOOK),
     "tests": (("list",), {"style": "list", "kid": 0} | LIST_LOOK),  # kid 0: all
     "date": (("line", "sheet"), {"style": "line", "week": True}),
     "countdown": (("big", "line"), {"style": "big", "event": "", "day": ""}),
     "waste": (("next", "list"), {"style": "next", "off": []} | LIST_LOOK),
     "calendar": (("today", "days"), {"style": "days", "off": []} | LIST_LOOK)}
-BLOCK_FRAMES = ("none", "box", "top")
+BLOCK_FRAMES = ("none", "box", "top", "dots")
 BLOCK_TEXT = {"small": 20, "medium": 26, "large": 34}
 BLOCK_ROOM = {"land": (800, 448), "port": (480, 768)}  # the lines below belong to "Updated" and the battery
 BLOCK_LEAST = (96, 32)
@@ -277,7 +277,8 @@ def check_block(data):
     if "text" in first:
         checked |= {"text": one_of(look["text"], BLOCK_TEXT), "head": look["head"] is True}
     if kind == "trains":
-        checked |= {"stop": check_named_stop(look["stop"]), "lines": check_lines(look["lines"])}
+        checked |= {"stop": check_named_stop(look["stop"]), "lines": check_lines(look["lines"]),
+                    "clock": look["clock"] is True}
     elif kind == "tests":
         checked["kid"] = whole(look["kid"], 0, MAX_ID)
     elif kind == "date":
@@ -296,11 +297,11 @@ def check_block(data):
 
 
 def check_departures(look):
-    look = DEPARTURES_LOOK | look  # a slide from before the split has no "split" and "sides"
+    look = DEPARTURES_LOOK | look  # an older slide does not have every setting
     if not isinstance(look["sides"], list) or len(look["sides"]) != 2:
         raise Refused("The track needs two sides. Reload the page.")
     return {"view": one_of(look["view"], DEPARTURE_VIEWS), "stop": check_named_stop(look["stop"]),
-            "lines": check_lines(look["lines"]), "split": one_of(look["split"], DEPARTURE_SPLITS),
+            "lines": check_lines(look["lines"]), "clock": look["clock"] is True, "split": one_of(look["split"], DEPARTURE_SPLITS),
             "sides": [clean(name, 40, "The heading", empty=True) for name in look["sides"]]}
 
 
@@ -529,12 +530,12 @@ def select(advance):
     return slides[place], place
 
 
-def load_font(size):
+def load_font(size, bold=False):
     # Pillow's built-in font has no umlauts
     try:
-        return ImageFont.truetype("DejaVuSans.ttf", size)  # in the container
+        return ImageFont.truetype("DejaVuSans-Bold.ttf" if bold else "DejaVuSans.ttf", size)  # in the container
     except OSError:
-        return ImageFont.truetype("arial.ttf", size)  # for tests on Windows
+        return ImageFont.truetype("arialbd.ttf" if bold else "arial.ttf", size)  # for tests on Windows
 
 
 def width_of(text, font):
@@ -1371,6 +1372,43 @@ def by_direction(coming):
     return sorted(groups.items(), key=lambda row: (line_order(row[0][0]), row[0][1]))
 
 
+def dotted(draw, left, right, y):
+    draw.point([(x, y + down) for x in range(round(left), round(right), 4) for down in (0, 1)], fill=0)
+
+
+def minutes_left(expected):
+    """Counted from now, so it is only right when the picture is new. Rounded down: better early than late."""
+    minutes = int((expected - time.time()) // 60)
+    if minutes >= 100:
+        return datetime.fromtimestamp(expected).strftime("%H:%M")
+    return f"IN {minutes} MIN" if minutes > 0 else "JETZT"
+
+
+def filled_lines(departures):
+    """Every second line has a black badge, so two lines are easy to tell apart."""
+    return sorted({departure[2] for departure in departures}, key=line_order)[::2]
+
+
+def draw_badges(draw, left, top, width, height, departures, columns, look, filled, size):
+    """Departures side by side: the line in a badge, the minutes below it."""
+    size = min(size, height / (3.4 if look["clock"] else 2.5))
+    cell = width / columns
+    size = fitted("IN 88 MIN", max(12, int(size)), cell - size * 0.6).size
+    half = (width_of("IN 88 MIN", load_font(size)) + 4) / 2  # the outer departures end at the edges
+    y = top + (height - size * (3.2 if look["clock"] else 2.3)) / 2 + size * 0.6
+    for number, (_, expected, line, *_) in enumerate(departures[:columns]):
+        x = left + (half + number * (width - 2 * half) / (columns - 1) if columns > 1 else width / 2)
+        font = load_font(max(11, round(size * 0.72)), bold=True)
+        wide, black = max(size * 1.9, width_of(line, font) + size * 0.9), line in filled
+        draw.rounded_rectangle((x - wide / 2, y - size * 0.58, x + wide / 2, y + size * 0.58), size * 0.58,
+                               fill=0 if black else 1, outline=0, width=2)
+        draw.text((x, y + 1), line, font=font, fill=1 if black else 0, anchor="mm")
+        say(draw, x, y + size * 1.3, minutes_left(expected), size, cell - 4, "mm")
+        if look["clock"]:
+            text = datetime.fromtimestamp(expected).strftime("%H:%M")
+            say(draw, x, y + size * 2.2, text, size * 0.7, cell - 4, "mm")
+
+
 def draw_departures(draw, look, screen):
     portrait, right = screen == PORTRAIT, screen[0] - 16
     if not look["stop"]:
@@ -1435,10 +1473,16 @@ def draw_departures(draw, look, screen):
         size = next((size for size in (24, 22, 20, 18) if width_of(text, load_font(size)) <= width - 202), 18)
         write(left + 202, y, text, size, width - 202)
 
-    rows = look["view"] == "rows"
-    draw_entry, least, most = (draw_row, 66, 96) if rows else (draw_departure, 48, 48)
+    def draw_strip(left, width, top, height, strip):
+        draw_badges(draw, left, top + 8, width, height - 16, strip, columns, look, filled, 44)
+
+    rows, badges = look["view"] == "rows", look["view"] == "badges"
+    draw_entry, least, most = (draw_row, 66, 96) if rows else (draw_strip, 150, 198) if badges else (draw_departure, 48, 48)
     sections = [by_direction(coming) if rows else coming for coming in (sides if split else sides[:1])]
     beside, band = split == "beside" and not portrait, 34 if split else 0  # portrait has no room for two columns
+    if badges:
+        look, filled, columns = DEPARTURES_LOOK | look, filled_lines(departures), 2 if portrait or beside else 3
+        sections = [[coming[start:start + columns] for start in range(0, len(coming), columns)] for coming in sections]
 
     def plan(start):
         """(how many entries each section shows, height of one entry)"""
@@ -1469,7 +1513,9 @@ def draw_departures(draw, look, screen):
             draw.text((left + 8, y + band // 2), name, font=load_font(22), fill=1, anchor="lm")
             y += band
         for place, entry in enumerate(section[:count]):
-            if place:
+            if place and badges:
+                dotted(draw, left, left + width, y)
+            elif place:
                 draw.line((left, y, left + width - 1, y), fill=0)
             draw_entry(left, width, y, height, entry)
             y += height
@@ -1614,7 +1660,17 @@ def block_trains(image, draw, w, h, look, kids, tests):
         say(draw, start, y, text, size, w - size * 4 * count - start - 8, same_size=True)
 
     empty = "No departures found" if fetched else "No answer from VVS"
-    if look["style"] == "rows":
+    if look["style"] == "badges" and coming:
+        size, top = BLOCK_TEXT[look["text"]], 0
+        if look["head"]:
+            say(draw, 0, size * 3 // 4, title, size, w)
+            top = size * 3 // 2
+            dotted(draw, 0, w, top)
+            top += 4
+        needed = width_of("IN 88 MIN", load_font(size)) + size * 0.6
+        columns = min(3, max(1, int(w // needed)))
+        draw_badges(draw, 0, top, w, h - top, coming, columns, {"clock": False} | look, filled_lines(coming), size)
+    elif look["style"] == "rows":
         block_rows(draw, w, h, look, title, by_direction(coming), direction, empty)
     else:
         block_rows(draw, w, h, look, title, coming, one, empty, count_rest=False)
@@ -1735,7 +1791,7 @@ def draw_block(item, size, kids, tests):
     image, look = Image.new("1", size, 1), item["look"]
     draw, (w, h) = ImageDraw.Draw(image), size
     side = 12 if look["frame"] == "box" else 0
-    top = 6 if look["frame"] == "top" else min(side, h // 6)
+    top = 6 if look["frame"] in ("top", "dots") else min(side, h // 6)
     inner = Image.new("1", (w - 2 * side, h - top - (top if side else 0)), 1)
     paint = {"weather": block_weather, "trains": block_trains, "tests": block_tests, "date": block_date,
              "countdown": block_countdown, "waste": block_waste, "calendar": block_calendar}[item["kind"]]
@@ -1743,6 +1799,8 @@ def draw_block(item, size, kids, tests):
     image.paste(inner, (side, top))
     if side:
         draw.rectangle((0, 0, w - 1, h - 1), outline=0, width=2)
+    elif look["frame"] == "dots":
+        dotted(draw, 0, w, 0)
     elif top:
         draw.rectangle((0, 0, w - 1, 1), fill=0)
     return image
