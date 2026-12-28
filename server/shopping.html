@@ -1,0 +1,105 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Shopping</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+:root{color-scheme:light dark;--desk:light-dark(#d9d9d9,#1b1b1b);--pane:light-dark(#fff,#282828);--ink:light-dark(#161616,#f1f1f1);--soft:light-dark(#575757,#b4b4b4);--line:light-dark(#c4c4c4,#484848);--act:light-dark(#1746c9,#9db8ff);--on:light-dark(#fff,#0d1a40);--tint:light-dark(#e6ecff,#2d3a62);--bad:light-dark(#b3201a,#ff9d96)}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--desk);color:var(--ink);font:17px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:560px;min-height:100dvh;margin:0 auto;padding:16px;background:var(--pane)}
+header{display:flex;align-items:baseline;justify-content:space-between;gap:12px}
+h1{font-size:24px;margin:0}
+h2{font-size:16px;margin:28px 0 4px;color:var(--soft)}
+p{margin:12px 0}
+a,summary{color:var(--act)}
+form{display:grid;grid-template-columns:1fr auto;gap:8px;position:sticky;top:0;padding:12px 0;background:var(--pane)}
+input,button{font:inherit;color:inherit;min-height:48px;border:1px solid var(--line);border-radius:6px;background:var(--pane);padding:0 14px}
+button{cursor:pointer}
+form button{background:var(--act);border-color:var(--act);color:var(--on);font-weight:600}
+:focus-visible{outline:3px solid var(--act);outline-offset:2px}
+#status{margin:0;color:var(--bad)}
+#status:empty{display:none}
+ul{list-style:none;margin:0;padding:0}
+li button{display:flex;align-items:center;gap:14px;width:100%;min-height:52px;padding:8px 4px;border:0;border-bottom:1px solid var(--line);border-radius:0;background:none;text-align:left;overflow-wrap:anywhere}
+li button::before{content:"";flex:none;width:24px;height:24px;border:2px solid var(--act);border-radius:5px}
+#bought button{color:var(--soft)}
+#bought span{text-decoration:line-through}
+#bought button::before{content:"✓";display:grid;place-items:center;background:var(--act);color:var(--on);font-size:16px;line-height:1}
+details{margin-top:28px}
+summary{min-height:44px;padding-top:10px;cursor:pointer}
+ol{padding-left:22px}
+ol li{margin:8px 0}
+code{display:block;margin-top:4px;padding:8px 10px;border-radius:6px;background:var(--tint);font-size:15px;overflow-wrap:anywhere;user-select:all;-webkit-user-select:all}
+</style>
+</head>
+<body>
+<main>
+<header><h1>Shopping</h1><a href="/">Edit slides</a></header>
+<form id="form"><input id="name" maxlength="60" required autocomplete="off" enterkeyhint="done" aria-label="New item" placeholder="New item"><button>Add</button></form>
+<p id="status" role="status"></p>
+<ul id="items"></ul>
+<p id="empty" hidden>Nothing to buy.</p>
+<section id="done" hidden><h2>Bought in the last 7 days. Tap to put back.</h2><ul id="bought"></ul></section>
+<details><summary>Add items with Siri</summary>
+<ol>
+<li>Turn on Tailscale on the iPhone. Open the Shortcuts app and tap + for a new shortcut.</li>
+<li>Name it with the words you want to say to Siri, for example <b>Shopping item</b>.</li>
+<li>Add the action <b>Dictate Text</b>.</li>
+<li>Add the action <b>Get Contents of URL</b>. Enter this address:<code id="address"></code></li>
+<li>Open the details of that action. Set Method to <b>POST</b> and Request Body to <b>JSON</b>.</li>
+<li>Add a new field of the type Text. The key is <b>text</b>. For the value, choose the variable <b>Dictated Text</b>.</li>
+<li>Add the action <b>Show Result</b>, with <b>Contents of URL</b> as its value.</li>
+<li>Run it once in the app, and allow what the iPhone asks.</li>
+</ol>
+<p>Then say "Hey Siri, Shopping item", and after that, for example, "milk and eggs". Each item gets its own line.</p>
+</details>
+</main>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+let asked = 0;
+
+async function send(path, data) {
+  const number = ++asked;
+  try {
+    const answer = await fetch("/shopping/" + path, data && { method: "POST", body: JSON.stringify(data) });
+    const list = await answer.json();
+    if (!answer.ok) throw new Error(list.error);
+    if (number === asked) show(list);  // a late answer must not bring back an old list
+    $("status").textContent = "";
+    return true;
+  } catch (error) {
+    $("status").textContent = error instanceof TypeError ? "The server does not answer. Is Tailscale on?" : error.message;
+    return false;
+  }
+}
+
+function show({ items, bought }) {
+  for (const [id, things] of [["items", items], ["bought", bought]]) $(id).replaceChildren(...things.map(thing => {
+    const row = document.createElement("li"), button = document.createElement("button"), name = document.createElement("span");
+    name.textContent = thing.name;
+    button.append(name);
+    button.setAttribute("aria-label", `${id === "items" ? "Bought" : "Put back"}: ${thing.name}`);
+    button.onclick = () => send("tick", { id: thing.id, bought: id === "items" });
+    row.append(button);
+    return row;
+  }));
+  $("empty").hidden = items.length > 0;
+  $("done").hidden = !bought.length;
+}
+
+$("form").onsubmit = async event => {
+  event.preventDefault();
+  const name = $("name").value;
+  if (name.trim() && await send("add", { name }) && $("name").value === name) $("name").value = "";
+};
+const refresh = () => { if (!document.hidden) send("items"); };
+document.addEventListener("visibilitychange", refresh);
+setInterval(refresh, 20000);
+$("address").textContent = location.origin + "/shopping/say";
+refresh();
+</script>
+</body>
+</html>

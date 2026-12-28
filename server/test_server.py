@@ -431,7 +431,8 @@ class ServerTest(unittest.TestCase):
 
     def test_other_websites_cannot_save(self):
         evil = {"Origin": "http://evil.example"}
-        for path in ("/save", "/preview", "/city", "/upload", "/calendar", "/forget"):
+        for path in ("/save", "/preview", "/city", "/upload", "/calendar", "/forget",
+                     "/shopping/add", "/shopping/tick", "/shopping/say"):
             self.refused(403, path, server.document(), evil)
         self.save(headers={"Origin": self.base})
 
@@ -649,7 +650,7 @@ class ServerTest(unittest.TestCase):
         tests = server.document()["tests"]
         self.assertEqual([test["subject"] for test in server.upcoming_tests(tests)], ["Today", "Later"])
         self.assertEqual(self.wake("timer"), 8)
-        self.assertEqual([server.days_left(n) for n in (0, 1, 9)], ["today", "tomorrow", "in 9 days"])
+        self.assertEqual([server.days_left(n, str) for n in (0, 1, 9)], ["today", "tomorrow", "in 9 days"])
         self.save(slides=[self.school_slide()], tests=[])  # nothing else to show
         self.assertEqual(self.wake("timer"), 8)
 
@@ -841,7 +842,7 @@ class ServerTest(unittest.TestCase):
             db.execute("INSERT OR REPLACE INTO boards VALUES (?, ?, ?)",
                        (STOP["id"], time.time() - age, json.dumps(server.parse_departures({"stopEvents": list(events)}))))
 
-    def words(self, slide):
+    def words(self, slide, **data):
         """Every text that is drawn on the slide."""
         texts, draw_text = [], server.ImageDraw.ImageDraw.text
 
@@ -849,7 +850,7 @@ class ServerTest(unittest.TestCase):
             texts.append(text)
             return draw_text(draw, place, text, *args, **options)
         with unittest.mock.patch.object(server.ImageDraw.ImageDraw, "text", spy):
-            self.draw(slide)
+            self.draw(slide, **data)
         return texts
 
     def test_device_gets_new_departures_and_preview_is_the_same(self):
@@ -904,7 +905,7 @@ class ServerTest(unittest.TestCase):
         self.board(ride(-5), ride(5, late=3), ride(9, "U91", "Nordstadt"))
         own = [{"line": "U92", "to": "Messe", "text": "Messe (über Hbf)", "show": True, "side": 0},
                {"line": "U91", "to": "Nordstadt", "text": "", "show": False, "side": 2}]
-        for view in server.DEPARTURE_VIEWS:
+        for view in ("rows", "list"):  # badges show no direction
             texts = self.words(self.departures_slide(view=view))
             self.assertTrue({"Messe", "Nordstadt", "U91", "+3"} <= set(texts), texts)
             texts = self.words(self.departures_slide(view=view, lines=own))
@@ -935,7 +936,7 @@ class ServerTest(unittest.TestCase):
             return [text for text in texts if text in ("Rein", "Raus", "Messe", "Nordstadt", "Westbad", "Kurzweg", "No departures")]
         render = server.render
         own = [{"line": "U91", "to": "Kurzweg", "text": "", "show": True, "side": 1}]
-        for view in server.DEPARTURE_VIEWS:
+        for view in ("rows", "list"):  # badges show no direction
             for portrait in (False, True):
                 for split in ("below", "beside"):
                     texts = order(portrait, view=view, split=split)
@@ -1003,6 +1004,25 @@ class ServerTest(unittest.TestCase):
                      {"lines": [entry, entry]}, {"lines": [entry | {"text": "x" * 61}]}, {"lines": [entry] * 101}):
             self.refused_save(slides=[self.departures_slide(**look)])
 
+    def test_badges_show_the_minutes_of_the_chosen_directions(self):
+        self.board(ride(0), ride(4, "U91", "Nord"), ride(4, late=2), ride(10), ride(130))
+        lines = [{"line": "U91", "to": "Nord", "text": "", "show": False, "side": 0}]
+        for slide in (self.departures_slide(view="badges", lines=lines),
+                      self.block_slide(self.block("trains", style="badges", stop=STOP, lines=lines, land=[16, 320, 768, 112]))):
+            words = self.words(slide)
+            self.assertEqual([word for word in words if word == "NOW" or word.startswith("IN ")][:3], ["NOW", "IN 6 MIN", "IN 10 MIN"])
+            self.assertNotIn("U91", words)
+            self.assertNotIn("IN 130 MIN", words)  # a clock time from 100 minutes on
+            look = slide.get("look") or slide["items"][0]["look"]
+            before = len(words)
+            look["clock"] = True
+            self.assertGreater(len(self.words(slide)), before)
+            old = {key: value for key, value in look.items() if key != "clock"}  # saved by an older version
+            if "view" in look:
+                self.assertFalse(server.check_departures(old)["clock"])
+            else:
+                self.assertFalse(server.check_block(slide["items"][0] | {"look": old})["look"]["clock"])
+
     def test_spare_departures_and_forgotten_stops(self):
         self.save(slides=[self.text_slide(1), self.departures_slide()])
         server.refresh_boards()
@@ -1016,7 +1036,7 @@ class ServerTest(unittest.TestCase):
 
     def block(self, kind, number=1, land=(16, 16, 384, 224), port=(16, 16, 448, 224), **look):
         return {"id": number, "kind": kind, "land": list(land), "port": list(port),
-                "look": {"frame": "none"} | server.BLOCKS[kind][1] | look}
+                "look": {"frame": "none", "lang": "en"} | server.BLOCKS[kind][1] | look}
 
     def block_slide(self, *blocks, number=1, **changes):
         return self.text_slide(number, items=list(blocks)) | changes
@@ -1039,7 +1059,8 @@ class ServerTest(unittest.TestCase):
         self.calendar((0, 1, "Holiday"), (3, "180000", "Dinner"))
         self.calendar((1, 1, "Paper"), kind="waste")
         blocks = [self.block("weather"), self.block("trains", stop=STOP), self.block("tests"), self.block("date"),
-                  self.block("countdown", event="Trip", day=DAYS[3]), self.block("waste"), self.block("calendar")]
+                  self.block("countdown", event="Trip", day=DAYS[3]), self.block("waste"), self.block("calendar"),
+                  self.block("shopping")]
         slides = [self.block_slide(*[block | {"id": 1}], number=number + 1, name=f"Slide {number}")
                   for number, block in enumerate(blocks)]
         data = self.school_data(3)
@@ -1069,7 +1090,7 @@ class ServerTest(unittest.TestCase):
         for size in ((96, 32), (96, 448), (800, 32), (208, 112), (800, 448)):
             for kind, look in looks:
                 for frame in server.BLOCK_FRAMES:
-                    look |= {"frame": frame, "event": long[:40], "day": "2099-01-01"} | ({"stop": STOP} if kind == "trains" else {})
+                    look |= {"frame": frame, "event": long[:40], "day": "2099-01-01"} | ({"stop": STOP} if kind == "trains" else {"lang": "de"} if kind == "date" else {})
                     left, top = (800 - size[0]) // 32 * 16, (448 - size[1]) // 32 * 16
                     block = self.block(kind, land=(left, top, *size), **look)
                     slide = server.check_slide(self.block_slide(block), (), server.LANDSCAPE)
@@ -1082,7 +1103,8 @@ class ServerTest(unittest.TestCase):
         for block, text in ((self.block("weather"), "No weather data"), (self.block("trains"), "Choose a stop"),
                             (self.block("trains", stop=STOP), "No answer from VVS"), (self.block("tests"), "No upcoming tests"),
                             (self.block("countdown"), "Choose a date"), (self.block("waste"), "Add the waste dates"),
-                            (self.block("calendar"), "Add a calendar")):
+                            (self.block("calendar"), "Add a calendar"),
+                            (self.block("shopping"), "Nothing to buy")):
             self.assertIn(text, self.words(self.block_slide(block)))
         self.calendar()
         self.assertIn("Nothing planned", self.words(self.block_slide(self.block("calendar"))))
@@ -1098,13 +1120,110 @@ class ServerTest(unittest.TestCase):
             self.refused_save(slides=[self.block_slide(good | {"land": bad})])
         for bad in ([385, 0, 96, 32], [0, 737, 96, 32], [0, 0, 481, 32], [0, 0, 96, 769], None):
             self.refused_save(slides=[self.block_slide(good | {"port": bad})])
-        for bad in (self.block("date", style="x"), self.block("date", frame="x"), self.block("tests", kid=-1),
+        for bad in (self.block("date", style="x"), self.block("date", frame="x"), self.block("date", lang="fr"), self.block("tests", kid=-1),
                     self.block("tests", text="huge"), self.block("countdown", event="x" * 41), self.block("countdown", day="soon"),
                     self.block("calendar", off=["1"]), self.block("trains", stop={"id": "a&b", "name": "x"}),
                     self.block("trains", stop=""), good | {"kind": "html"}, good | {"kind": []}, good | {"look": None}):
             self.refused_save(slides=[self.block_slide(bad)])
         self.refused_save(slides=[self.block_slide(good, name="x" * 41)])
         self.assertEqual(server.document(), before)
+
+    def test_date_in_english_and_german(self):
+        german, english = {"lang": "de"}, {"lang": "en"}
+        for day, look, texts in (
+                ("2026-12-03", german, ("Donnerstag, 03 Dez. 2026", "KW 49")),
+                ("2026-12-28", german | {"style": "sheet"}, ("Montag", "28", "Dez. 2026, KW 53")),
+                ("2027-01-01", german, ("Freitag, 01 Jan. 2027", "KW 53")),  # the week belongs to the old year
+                ("2027-03-06", german | {"style": "sheet", "week": False}, ("Samstag", "06", "März 2027")),
+                ("2026-12-03", english, ("Thursday, 3 December", "Week 49")),
+                ("2026-12-28", english | {"style": "sheet"}, ("Monday", "28", "December, week 53"))):
+            with self.subTest(day=day, look=look), unittest.mock.patch.object(server, "date") as clock:
+                clock.today.return_value = date.fromisoformat(day)
+                block = self.block("date", land=(0, 0, 768, 200), **look)
+                words = self.words(self.block_slide(block))
+                for text in texts:
+                    self.assertIn(text, words)
+                if look.get("week") is False:
+                    self.assertNotIn("KW", words)
+        old = self.block("date")
+        del old["look"]["lang"]  # a slide from before the choice stays in English
+        self.assertIn("Week ", " ".join(self.words(self.block_slide(old))))
+        self.save(slides=[self.block_slide(old)])
+        self.assertEqual(server.document()["slides"][0]["items"][0]["look"]["lang"], "en")
+
+    def test_every_text_is_in_german(self):
+        """No English text is left on any slide or block, without data, with data and with old data."""
+        class Strict(dict):
+            def get(self, text, other=None):
+                return self[text]  # a missing translation is an error here
+        german = Strict(server.GERMAN)
+        self.assertLessEqual({*server.WEATHER_CODES.values(), *server.COLUMNS.values()}, german.keys())
+        english = {text for text, own in german.items() if text != own}
+        parts = re.compile(r"Updated|as of|more|until|day|Tests|\b(Mon|Tue|Wed|Thu|Fri|Sat|Sun|Rain|Week|NOW)\b")
+
+        def slides(kinds=server.BLOCKS):
+            for kind in kinds:
+                for style in server.BLOCKS[kind][0]:
+                    for look in {"countdown": [{}, *({"event": "Reise", "day": DAYS[n]} for n in (0, 1, 3)), {"day": "2020-01-01"}],
+                                 "trains": [{}, {"stop": STOP}], "tests": [{}, {"kid": 1}],
+                                 "calendar": [{}, {"off": list(range(1, 9))}]}.get(kind, [{}]):
+                        yield self.block_slide(self.block(kind, land=(0, 0, 400, 150), style=style, **{"lang": "de"} | look))
+            for view in server.WEATHER_VIEWS:
+                yield self.weather_slide(view=view, lang="de")
+            for style in ("list", "table"):
+                yield self.school_slide(style=style, cols=list(server.COLUMNS), lang="de")
+                yield self.school_slide(style=style, lang="de")
+            for view in server.DEPARTURE_VIEWS:
+                yield self.departures_slide(view=view, lang="de", split="below", sides=["Rein", "Raus"])
+            yield self.departures_slide(stop=None, lang="de")
+
+        def check(*wanted, **data):
+            drawn = set()
+            with unittest.mock.patch.object(server, "GERMAN", german):
+                for slide in slides():
+                    words = self.words(slide, **data)
+                    self.assertTrue(words[-1].startswith("Stand "), (slide, words))
+                    self.assertFalse([word for word in words if word in english or parts.search(word)], slide)
+                    drawn |= set(words)
+            for text in wanted:
+                self.assertTrue(any(text in word for word in drawn), (text, drawn))
+
+        check("Haltestelle wählen", "Keine Antwort vom VVS", "Keine Wetterdaten", "Keine Klassenarbeiten", "Datum wählen",
+              "Mülltermine hinzufügen", "Kalender hinzufügen", "Nichts zu kaufen", "Heute: Reise", "Tag bis", "Termin ist vorbei")
+        server.add_things([f"Ding {number}" for number in range(9)])
+        self.calendar((0, 1, "Fest"), (1, 1, "Zoo"), *((n, 1, "Kino") for n in range(2, 9)))
+        self.calendar((1, 1, "Papier"), (2, 1, "Rest"), kind="waste")
+        self.board(*(ride(number // 2, f"U{80 + number}", "Messe") for number in range(1, 40)))
+        forecast = server.parse_forecast(FORECAST)
+        server.store(forecast=json.dumps(forecast), fetched=str(time.time()))
+        data = self.school_data(40, 2)
+        check("JETZT", "Regen", "Gefühlt", "heute", "morgen", "in 3 Tagen", "Fach", "weitere Richtungen", "weitere", "Morgen",
+              "Klassenarbeiten: Kid 1", "Müllabfuhr", "Familienkalender", "Kalender wählen", "Einkaufen", "KW ", **data)
+        self.board(age=600)
+        server.store(fetched=str(time.time() - server.WEATHER_LATE - 60))
+        with closing(server.connect()) as db, db:
+            db.execute("UPDATE calendars SET url = 'x', fetched = ?", (time.time() - server.CALENDAR_LATE - 60,))
+        check("Keine Abfahrten gefunden", "(Stand ", **data)
+
+    def test_language_is_kept_and_starts_in_english(self):
+        slides = [self.weather_slide(1), self.school_slide(2), self.departures_slide(3), self.block_slide(self.block("tests"), number=4)]
+        for lang in ("de", "en"):
+            for slide in slides:
+                (slide.get("look") or slide["items"][0]["look"])["lang"] = lang
+            self.assertEqual(self.save(slides=slides)["slides"], slides)
+        for slide in slides:
+            look = slide.get("look") or slide["items"][0]["look"]
+            for bad in ("fr", None, 1):
+                look["lang"] = bad
+                self.refused_save(slides=[slide])
+            del look["lang"]  # from before the choice
+            self.assertTrue(self.words(slide)[-1].startswith("Updated"))
+        self.assertEqual({(slide.get("look") or slide["items"][0]["look"])["lang"] for slide in self.save(slides=slides)["slides"]}, {"en"})
+
+    def test_footer_is_german_only_with_german_blocks(self):
+        german, english = self.block("date", lang="de"), self.block("tests") | {"id": 2}
+        for blocks, word in (([german], "Stand"), ([german, english], "Updated"), ([], "Updated")):
+            self.assertTrue(self.words(self.block_slide(*blocks))[-1].startswith(word), blocks)
 
     def test_waste_and_calendar_texts(self):
         self.calendar((-1, 1, "Over"), (1, 1, "Paper"), (1, 1, "Bio"), (9, 1, "Rest"), kind="waste")
@@ -1114,7 +1233,7 @@ class ServerTest(unittest.TestCase):
         self.assertNotIn("Paper", words)
         self.calendar((-1, 3, "Trip"), (-1, "235900", "Over"), (0, "235959", "Late"), (14, 1, "Last"), (15, 1, "Too far"))
         words = self.words(self.block_slide(self.block("calendar", land=(0, 0, 800, 448))))
-        self.assertEqual(words[1:-1], ["Today", "Trip", "Today", "23:59", "Late", server.near_day(date.today() + timedelta(14)), "Last"])
+        self.assertEqual(words[1:-1], ["Today", "Trip", "Today", "23:59", "Late", server.near_day(date.today() + timedelta(14), str), "Last"])
         words = self.words(self.block_slide(self.block("calendar", style="today")))
         self.assertEqual(words[:-1], ["Today", "Trip", "23:59", "Late"])
 
@@ -1210,6 +1329,69 @@ class ServerTest(unittest.TestCase):
             start = time.monotonic()
             server.get_ready(self.block_slide(*blocks))
         self.assertLess(time.monotonic() - start, 0.5)
+
+    # ---- shopping list
+
+    def say(self, text):
+        headers, body = self.fetch("/shopping/say", {}, json.dumps({"text": text}).encode())
+        self.assertEqual(headers["Content-Type"], "text/plain; charset=utf-8")
+        return body.decode()
+
+    def to_buy(self):
+        return [thing["name"] for thing in json.loads(self.fetch("/shopping/items")[1])["items"]]
+
+    def test_spoken_items_are_split(self):
+        for text, names in (("milk", ["Milk"]), ("Milk, eggs, and bread.", ["Milk", "Eggs", "Bread"]),
+                            ("Milch und Äpfel", ["Milch", "Äpfel"]), ("1,5 Liter Saft, Brot", ["1,5 Liter Saft", "Brot"]),
+                            ("Sand\nbrandy AND candy", ["Sand", "Brandy", "Candy"]), ("milk and Milk", ["Milk"])):
+            with self.subTest(text), closing(server.connect()) as db, db:
+                db.execute("DELETE FROM shopping")
+                db.commit()
+                self.assertEqual(self.say(text), f"Added {', '.join(names)}. {len(names)} to buy.")
+                self.assertEqual(self.to_buy(), names)
+
+    def test_spoken_items_that_are_not_added(self):
+        self.say("milk")
+        self.assertEqual(self.say("MILK"), "Already on the list. 1 to buy.")
+        for text in ("", " . ", ", and "):
+            self.assertEqual(self.say(text), "Nothing was added. I did not hear an item.")
+        self.assertEqual(self.say("eggs, " + "x" * 61), "Nothing was added. The item is too long.")
+        self.assertEqual(self.to_buy(), ["Milk"])
+        server.add_things([f"thing {number}" for number in range(99)])
+        self.assertIn("The list is full", self.say("one more"))
+        self.assertEqual(len(self.to_buy()), 100)
+        number = server.shopping_list()["items"][0]["id"]
+        self.post("/shopping/tick", {"id": number, "bought": True})
+        self.say("tea")
+        self.assertIn("The list is full", self.refused(400, "/shopping/tick", {"id": number, "bought": False}))
+        self.assertEqual((len(self.to_buy()), len(server.shopping_list()["bought"])), (100, 1))
+        self.refused(400, "/shopping/say", {"words": "milk"})
+
+    def test_tick_off_and_put_back(self):
+        items = self.post("/shopping/add", {"name": " salt and  vinegar chips "})["items"]
+        self.assertEqual([thing["name"] for thing in items], ["Salt and vinegar chips"])
+        number = items[0]["id"]
+        after = self.post("/shopping/tick", {"id": number, "bought": True})
+        self.assertEqual(after, {"items": [], "bought": items})
+        self.assertEqual(self.post("/shopping/tick", {"id": number, "bought": False}), {"items": items, "bought": []})
+        self.post("/shopping/tick", {"id": number, "bought": True})
+        again = self.post("/shopping/add", {"name": "salt and vinegar chips"})
+        self.assertEqual((len(again["items"]), again["bought"]), (1, []))  # not on both lists
+        self.post("/shopping/tick", {"id": again["items"][0]["id"], "bought": True})
+        with closing(server.connect()) as db, db:
+            db.execute("UPDATE shopping SET bought = bought - ?", (server.BOUGHT_AGE + 1,))
+        self.assertEqual(server.shopping_list(), {"items": [], "bought": []})
+        self.refused(400, "/shopping/add", {"name": " "})
+
+    def test_shopping_block_shows_what_is_left(self):
+        self.say("milk, eggs, bread")
+        first = server.shopping_list()["items"][0]["id"]
+        self.post("/shopping/tick", {"id": first, "bought": True})
+        words = self.words(self.block_slide(self.block("shopping")))
+        self.assertIn("Eggs", words)
+        self.assertIn("Bread", words)
+        self.assertNotIn("Milk", words)
+        self.assertEqual(json.loads(self.fetch("/state")[1])["shopping"], ["Eggs", "Bread"])
 
     def test_page_knows_the_same_blocks(self):
         page = self.fetch("/")[1].decode()

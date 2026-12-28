@@ -23,6 +23,7 @@ import ical
 PORT = 8080
 DB_PATH = os.environ.get("DB_PATH", "/data/trmnl.db")
 PAGE = Path(__file__).with_name("page.html").read_bytes()
+SHOPPING_PAGE = Path(__file__).with_name("shopping.html").read_bytes()
 DEFAULTS = {"message": "Write a message on the web page.", "size": "medium", "minutes": "60",
             "quiet": "0", "quiet_from": "23:00", "quiet_to": "06:00",  # no updates between these times
             "portrait": "0",
@@ -37,13 +38,39 @@ DEFAULTS = {"message": "Write a message on the web page.", "size": "medium", "mi
             "lat": "48.78232", "lon": "9.17702", "forecast": "", "fetched": "0"}
 MAX_KIDS, MAX_TESTS, MAX_SLIDES, MAX_ITEMS = 8, 200, 60, 30
 MAX_ID = 2**53 - 1  # the largest whole number that a browser keeps exactly
+# the server has no German locale
+GERMAN_MONTHS = ("Jan.", "Feb.", "März", "Apr.", "Mai", "Juni", "Juli", "Aug.", "Sep.", "Okt.", "Nov.", "Dez.")
+LANGUAGES = ("en", "de")
+GERMAN = {  # every text that the server draws, except the ones that a person typed. A test finds missing ones.
+    "Updated": "Stand", "as of": "Stand", "Today": "Heute", "Tomorrow": "Morgen", "today": "heute", "tomorrow": "morgen",
+    "in {} days": "in {} Tagen", "+{} more": "+{} weitere",
+    "Monday": "Montag", "Tuesday": "Dienstag", "Wednesday": "Mittwoch", "Thursday": "Donnerstag", "Friday": "Freitag",
+    "Saturday": "Samstag", "Sunday": "Sonntag",
+    "Date": "Datum", "Days left": "Wann", "Subject": "Fach", "Note": "Notiz", "Kid": "Kind",
+    "School tests": "Klassenarbeiten", "Tests: {}": "Klassenarbeiten: {}", "No upcoming tests": "Keine Klassenarbeiten",
+    "No weather data": "Keine Wetterdaten", "No hourly data": "Keine Stundenwerte", "Feels like": "Gefühlt",
+    "Rain": "Regen", "Wind": "Wind", "Sun": "Sonne",
+    "Clear": "Klar", "Mainly clear": "Meist klar", "Partly cloudy": "Teils bewölkt", "Overcast": "Bedeckt",
+    "Fog": "Nebel", "Rime fog": "Reifnebel", "Light drizzle": "Leichter Niesel", "Drizzle": "Nieselregen",
+    "Heavy drizzle": "Starker Niesel", "Freezing drizzle": "Gefrierender Niesel", "Light rain": "Leichter Regen",
+    "Heavy rain": "Starker Regen", "Freezing rain": "Gefrierender Regen", "Light snow": "Leichter Schnee",
+    "Snow": "Schnee", "Heavy snow": "Starker Schnee", "Snow grains": "Schneegriesel", "Light showers": "Leichte Schauer",
+    "Showers": "Schauer", "Heavy showers": "Starke Schauer", "Snow showers": "Schneeschauer", "Thunderstorm": "Gewitter",
+    "Thunderstorm, hail": "Gewitter mit Hagel", "Heavy thunderstorm": "Starkes Gewitter", "Unknown": "Unbekannt",
+    "Choose a stop": "Haltestelle wählen", "No departures found": "Keine Abfahrten gefunden", "No departures": "Keine Abfahrten",
+    "No answer from VVS": "Keine Antwort vom VVS", "+{} more directions": "+{} weitere Richtungen", "NOW": "JETZT",
+    "Choose a date": "Datum wählen", "day until": "Tag bis", "days until": "Tage bis", "the event": "Termin",
+    "{} is over": "{} ist vorbei", "Today: {}": "Heute: {}",
+    "Waste collection": "Müllabfuhr", "No dates left": "Keine Termine mehr", "Add the waste dates": "Mülltermine hinzufügen",
+    "Family calendar": "Familienkalender", "Nothing planned": "Nichts geplant", "Choose a calendar": "Kalender wählen",
+    "Add a calendar": "Kalender hinzufügen", "Shopping": "Einkaufen", "Nothing to buy": "Nichts zu kaufen"}
 COLUMNS = {"date": "Date", "days": "Days left", "subject": "Subject", "note": "Note", "kid": "Kid"}
 KID_GAPS = {"None": 0, "Small": 12, "Medium": 24, "Large": 48}
 NAME_HEIGHT = 38  # name of a kid
 LINE_HEIGHT = 28  # second line of a test, in portrait
 ROW_HEIGHTS = {"Tight": 28, "Normal": 34, "Wide": 44, "Extra wide": 56}
 TESTS_LOOK = {"style": "list", "gap": "Medium", "rows": "Normal", "side": False,
-              "cols": ["date", "days", "subject", "note"], "title": "",
+              "cols": ["date", "days", "subject", "note"], "title": "", "lang": "en",
               # dots right and down from the automatic place, for "title", "all" or the number of a kid
               "moves": {"landscape": {}, "portrait": {}}}
 MAX_MOVE = 800
@@ -51,10 +78,10 @@ TOP, EDGE = 10, 16  # automatic place of the first line
 KID_WIDTH = 240  # a table that is moved to the right gets narrower, but not more than this
 WEATHER_VIEWS = ("full", "hours", "simple")
 WEATHER_FACTS = ("feels", "rain", "wind", "sun")
-WEATHER_LOOK = {"view": "full", "show": list(WEATHER_FACTS)}
-DEPARTURE_VIEWS = ("rows", "list")
+WEATHER_LOOK = {"view": "full", "show": list(WEATHER_FACTS), "lang": "en"}
+DEPARTURE_VIEWS = ("rows", "list", "badges")
 DEPARTURE_SPLITS = ("", "below", "beside")
-DEPARTURES_LOOK = {"view": "rows", "stop": None, "lines": [], "split": "",
+DEPARTURES_LOOK = {"view": "rows", "stop": None, "lines": [], "clock": False, "split": "", "lang": "en",
                    "sides": ["Towards Hauptbahnhof", "Away from Hauptbahnhof"]}
 VVS = "https://www3.vvs.de/mngvvs/"  # the VVS timetable service, no key needed
 VVS_FRESH = 60  # a newer answer is not asked for again
@@ -68,17 +95,20 @@ CALENDAR_LATE = 24 * 60 * 60  # from then on the block shows the day of the data
 CALENDAR_DAYS = 400  # how far ahead events are kept
 AGENDA_DAYS = 14  # how far ahead the calendar block looks
 MAX_CALENDARS, MAX_CALENDAR = 10, 10 * 1024 * 1024
+MAX_SHOPPING, MAX_THING = 100, 60  # things to buy, and letters of one thing
+BOUGHT_AGE = 7 * 24 * 60 * 60  # how long a bought thing can be put back
 # Small blocks on a free slide. "land" and "port" hold their place as [left, top, width, height] in dots.
 LIST_LOOK = {"text": "medium", "head": True}
 BLOCKS = {  # kind: (styles, first settings)
     "weather": (("now", "today", "days"), {"style": "today"}),
-    "trains": (("list", "rows"), {"style": "list", "stop": None, "lines": []} | LIST_LOOK),
+    "trains": (("list", "rows", "badges"), {"style": "list", "stop": None, "lines": [], "clock": False} | LIST_LOOK),
     "tests": (("list",), {"style": "list", "kid": 0} | LIST_LOOK),  # kid 0: all
     "date": (("line", "sheet"), {"style": "line", "week": True}),
     "countdown": (("big", "line"), {"style": "big", "event": "", "day": ""}),
     "waste": (("next", "list"), {"style": "next", "off": []} | LIST_LOOK),
-    "calendar": (("today", "days"), {"style": "days", "off": []} | LIST_LOOK)}
-BLOCK_FRAMES = ("none", "box", "top")
+    "calendar": (("today", "days"), {"style": "days", "off": []} | LIST_LOOK),
+    "shopping": (("list",), {"style": "list"} | LIST_LOOK)}
+BLOCK_FRAMES = ("none", "box", "top", "dots")
 BLOCK_TEXT = {"small": 20, "medium": 26, "large": 34}
 BLOCK_ROOM = {"land": (800, 448), "port": (480, 768)}  # the lines below belong to "Updated" and the battery
 BLOCK_LEAST = (96, 32)
@@ -132,6 +162,7 @@ def connect():
     # the url is a secret: state() never sends it. An uploaded file has none.
     db.execute("CREATE TABLE IF NOT EXISTS calendars (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT, name TEXT,"
                " url TEXT, fetched REAL, failed INTEGER, events TEXT)")
+    db.execute("CREATE TABLE IF NOT EXISTS shopping (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, bought REAL)")
     if not db.execute("SELECT 1 FROM settings WHERE key = 'version'").fetchone():
         migrate(db)
     return db
@@ -268,16 +299,18 @@ def check_item(data, screen):
 def check_block(data):
     kind, places = data["kind"], {}
     styles, first = BLOCKS[kind]
-    look = first | data["look"]
+    look = {"lang": "en"} | first | data["look"]
     for shape, room in BLOCK_ROOM.items():
         left, top, width, height = data[shape]
         places[shape] = [whole(left, 0, room[0] - BLOCK_LEAST[0]), whole(top, 0, room[1] - BLOCK_LEAST[1])]
         places[shape] += [whole(width, BLOCK_LEAST[0], room[0] - left), whole(height, BLOCK_LEAST[1], room[1] - top)]
-    checked = {"style": one_of(look["style"], styles), "frame": one_of(look.get("frame", "none"), BLOCK_FRAMES)}
+    checked = {"style": one_of(look["style"], styles), "frame": one_of(look.get("frame", "none"), BLOCK_FRAMES),
+               "lang": one_of(look["lang"], LANGUAGES)}
     if "text" in first:
         checked |= {"text": one_of(look["text"], BLOCK_TEXT), "head": look["head"] is True}
     if kind == "trains":
-        checked |= {"stop": check_named_stop(look["stop"]), "lines": check_lines(look["lines"])}
+        checked |= {"stop": check_named_stop(look["stop"]), "lines": check_lines(look["lines"]),
+                    "clock": look["clock"] is True}
     elif kind == "tests":
         checked["kid"] = whole(look["kid"], 0, MAX_ID)
     elif kind == "date":
@@ -296,12 +329,13 @@ def check_block(data):
 
 
 def check_departures(look):
-    look = DEPARTURES_LOOK | look  # a slide from before the split has no "split" and "sides"
+    look = DEPARTURES_LOOK | look  # an older slide does not have every setting
     if not isinstance(look["sides"], list) or len(look["sides"]) != 2:
         raise Refused("The track needs two sides. Reload the page.")
     return {"view": one_of(look["view"], DEPARTURE_VIEWS), "stop": check_named_stop(look["stop"]),
-            "lines": check_lines(look["lines"]), "split": one_of(look["split"], DEPARTURE_SPLITS),
-            "sides": [clean(name, 40, "The heading", empty=True) for name in look["sides"]]}
+            "lines": check_lines(look["lines"]), "clock": look["clock"] is True, "split": one_of(look["split"], DEPARTURE_SPLITS),
+            "sides": [clean(name, 40, "The heading", empty=True) for name in look["sides"]],
+            "lang": one_of(look["lang"], LANGUAGES)}
 
 
 def check_named_stop(stop):
@@ -356,8 +390,9 @@ def check_slide(data, photos, screen):
     if kind == "departures":
         return slide | {"look": check_departures(look)}
     if kind == "weather":
+        look = WEATHER_LOOK | look
         return slide | {"look": {"view": one_of(look["view"], WEATHER_VIEWS),
-                                 "show": some_of(look["show"], WEATHER_FACTS)}}
+                                 "show": some_of(look["show"], WEATHER_FACTS), "lang": one_of(look["lang"], LANGUAGES)}}
     look = TESTS_LOOK | look  # a slide from before the title has no "title" and "moves"
     columns = some_of(look["cols"], COLUMNS)
     if not columns:
@@ -365,7 +400,7 @@ def check_slide(data, photos, screen):
     return slide | {"look": {"style": one_of(look["style"], ("list", "table")), "gap": one_of(look["gap"], KID_GAPS),
                              "rows": one_of(look["rows"], ROW_HEIGHTS), "side": look["side"] is True,
                              "cols": columns, "title": clean(look["title"], 60, "The title", empty=True),
-                             "moves": check_moves(look["moves"])}}
+                             "moves": check_moves(look["moves"]), "lang": one_of(look["lang"], LANGUAGES)}}
 
 
 def check_quiet(data):
@@ -451,7 +486,7 @@ def state():
     return document() | {"photos": sizes, "next": select(True)[0]["id"], "city": settings["city"],
                          "place": settings["place"], "fetched": settings["fetched"], "seen": settings["seen"],
                          "battery": battery, "low": 0 < battery < LOW_BATTERY_VOLTS,
-                         "calendars": list_calendars()}
+                         "calendars": list_calendars(), "shopping": [entry["name"] for entry in shopping_list()["items"]]}
 
 
 def picture_path(number):
@@ -529,12 +564,12 @@ def select(advance):
     return slides[place], place
 
 
-def load_font(size):
+def load_font(size, bold=False):
     # Pillow's built-in font has no umlauts
     try:
-        return ImageFont.truetype("DejaVuSans.ttf", size)  # in the container
+        return ImageFont.truetype("DejaVuSans-Bold.ttf" if bold else "DejaVuSans.ttf", size)  # in the container
     except OSError:
-        return ImageFont.truetype("arial.ttf", size)  # for tests on Windows
+        return ImageFont.truetype("arialbd.ttf" if bold else "arial.ttf", size)  # for tests on Windows
 
 
 def width_of(text, font):
@@ -831,6 +866,76 @@ def list_calendars():
             for kind in CALENDAR_AGE for entry in stored_calendars(kind)]
 
 
+def shopping_list():
+    """What is still to buy, oldest first, and what was bought in the last days, newest first."""
+    with closing(connect()) as db:
+        rows = db.execute("SELECT id, name, bought FROM shopping WHERE bought IS NULL OR bought > ?"
+                          " ORDER BY bought DESC, id", (time.time() - BOUGHT_AGE,)).fetchall()
+    things = [({"id": number, "name": name}, bought) for number, name, bought in rows]
+    return {"items": [thing for thing, bought in things if bought is None],
+            "bought": [thing for thing, bought in things if bought is not None]}
+
+
+def add_things(names):
+    """Put all of the names on the list, or none. Returns those that were not on it yet."""
+    names = [clean(name, MAX_THING, "The item") for name in names]
+    names = [name[0].upper() + name[1:] for name in names]
+    with closing(connect()) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("DELETE FROM shopping WHERE bought <= ?", (time.time() - BOUGHT_AGE,))
+        known = {name.casefold(): (number, bought)
+                 for number, name, bought in db.execute("SELECT id, name, bought FROM shopping ORDER BY bought IS NULL")}
+        new = {}
+        for name in names:
+            number, bought = known.get(name.casefold(), (None, 0))
+            if bought is not None:  # new, or bought before
+                new.setdefault(name.casefold(), name)
+                db.execute("DELETE FROM shopping WHERE id = ?", (number,))
+        db.executemany("INSERT INTO shopping (name) VALUES (?)", [(name,) for name in new.values()])
+        if new:
+            check_room(db)
+    return list(new.values())
+
+
+def add_thing(data):
+    """One item from the page, exactly as it was typed."""
+    add_things([data["name"]])
+    return shopping_list()
+
+
+def check_room(db):
+    """Called after a change and before the commit, so a refusal undoes the change."""
+    if db.execute("SELECT count(*) FROM shopping WHERE bought IS NULL").fetchone()[0] > MAX_SHOPPING:
+        raise Refused(f"The list is full. It holds up to {MAX_SHOPPING} items.")
+
+
+def tick_thing(data):
+    bought = time.time() if data["bought"] is True else None
+    with closing(connect()) as db, db:
+        db.execute("UPDATE shopping SET bought = ? WHERE id = ?", (bought, whole(data["id"], 1, MAX_ID)))
+        if not bought:
+            check_room(db)
+    return shopping_list()
+
+
+def say_things(data):
+    """Items in one spoken sentence, from the iPhone shortcut. Returns the sentence that Siri says."""
+    try:
+        spoken = plain(data["text"], MAX_MESSAGE, "The text").strip().rstrip(".!")
+        # a comma inside a number stays: "1,5 Liter Milch"
+        names = re.split(r"(?:[;\n]|,(?!\d))\s*(?:(?:and|und)\s)?|\s(?:and|und|&)\s", spoken, flags=re.IGNORECASE)
+        names = [name for name in names if name.strip().lower() not in ("", "and", "und")]
+        if not names:
+            raise Refused("I did not hear an item.")
+        new = add_things(names)
+    except Refused as error:
+        return f"Nothing was added. {error}"
+    count = len(shopping_list()["items"])
+    if not new:
+        return f"Already on the list. {count} to buy."
+    return f"Added {', '.join(new)}. {count} to buy."
+
+
 def refresh_calendars():
     """Read the calendars again that have a link. On failure the old events stay."""
     with closing(connect()) as db:
@@ -895,6 +1000,18 @@ def percent(value):
 
 def degrees(value):
     return "?" if value is None else f"{round(value)}°"
+
+
+def language(look):
+    """A function that puts a text of the server into the language of this slide or block."""
+    german = look.get("lang") == "de"  # one from before the choice has no "lang"
+    return lambda text: GERMAN.get(text, text) if german else text
+
+
+def short_day(day, t):
+    english = day.strftime("%A")
+    name = english[:3] if t(english) == english else t(english)[:2]
+    return f"{name} {day:%d.%m.}"
 
 
 def condition(code):
@@ -998,7 +1115,7 @@ def wind_speed(forecast):
 
 def draw_weather(image, draw, settings, look):
     portrait = image.size == PORTRAIT
-    middle, full = image.width // 2, image.width - 32
+    middle, full, t = image.width // 2, image.width - 32, language(look)
 
     def write(x, y, text, size, anchor="mm", width=full - 8):
         draw.text((x, y), text, font=fitted(text, size, width), fill=0, anchor=anchor)
@@ -1013,17 +1130,17 @@ def draw_weather(image, draw, settings, look):
     forecast, now, days = weather_now(settings)
     if not days:
         write(middle, 40, settings["city"], 48)
-        write(middle, 220, "No weather data", 48)
+        write(middle, 220, t("No weather data"), 48)
         return
     city = settings["city"]
     if time.time() - float(settings["fetched"]) > WEATHER_LATE:
-        city += f" (as of {forecast['time'][11:16]})"
+        city += f" ({t('as of')} {forecast['time'][11:16]})"
     today = days[0]
-    values = {"feels": ("Feels like", degrees(forecast["feels"])),
-              "rain": ("Rain", percent(today[4])),
-              "wind": ("Wind", wind_speed(forecast)),
-              "sun": ("Sun", f"{(today[5] or '')[11:16] or '?'} – {(today[6] or '')[11:16] or '?'}")}
-    facts = [("Today", f"{degrees(today[2])} / {degrees(today[3])}")]
+    values = {"feels": (t("Feels like"), degrees(forecast["feels"])),
+              "rain": (t("Rain"), percent(today[4])),
+              "wind": (t("Wind"), wind_speed(forecast)),
+              "sun": (t("Sun"), f"{(today[5] or '')[11:16] or '?'} – {(today[6] or '')[11:16] or '?'}")}
+    facts = [(t("Today"), f"{degrees(today[2])} / {degrees(today[3])}")]
     facts += [values[name] for name in WEATHER_FACTS if name in look["show"]]
     kind = icon_kind(forecast["code"], forecast["is_day"])
 
@@ -1037,7 +1154,7 @@ def draw_weather(image, draw, settings, look):
         if portrait:
             icon(kind, 95, 88, 150)
             write(190, 78, degrees(forecast["now"]), 110, "lm", 274)
-            write(190, 150, condition(forecast["code"]), 26, "lm", 274)
+            write(190, 150, t(condition(forecast["code"])), 26, "lm", 274)
             write(16, 188, city, 26, "lm", 448)
             rule(16, 210, 448)
             fact_rows(216, 170 / len(facts))
@@ -1045,7 +1162,7 @@ def draw_weather(image, draw, settings, look):
             return
         icon(kind, 80, 80, 138)
         write(172, 74, degrees(forecast["now"]), 100, "lm", 290)
-        write(172, 140, condition(forecast["code"]), 24, "lm", 285)
+        write(172, 140, t(condition(forecast["code"])), 24, "lm", 285)
         write(16, 174, city, 24, "lm", 440)
         for number, (name, value) in enumerate(facts):
             y = 20 + number * 33 + (5 - len(facts)) * 14
@@ -1061,7 +1178,7 @@ def draw_weather(image, draw, settings, look):
         hours = [hour for hour in forecast["hours"] if hour[0] >= start][:24]
         known = [hour[1] for hour in hours if hour[1] is not None]
         if not known:
-            return write(middle, (top + bottom) // 2, "No hourly data", 24)
+            return write(middle, (top + bottom) // 2, t("No hourly data"), 24)
         base, bar = bottom - 24, (bottom - top) * 0.38
         high, low = top + (88 if icons else 30), base - bar - 8
         span = max(known) - min(known) or 1
@@ -1085,13 +1202,13 @@ def draw_weather(image, draw, settings, look):
                 write(x, min(near) - 19, degrees(hour[1]), 24)  # clear of a steep line
             if icons:
                 icon(icon_kind(hour[3], hour[4]), x, top + 28, 60)
-        write(image.width - 16, bottom - 10, "Rain", 16, "rm")
+        write(image.width - 16, bottom - 10, t("Rain"), 16, "rm")
 
     if look["view"] == "simple" and portrait:
         write(240, 34, city, 32)
         icon(kind, 240, 205, 290)
         write(240, 425, degrees(forecast["now"]), 190)
-        write(240, 550, condition(forecast["code"]), 40)
+        write(240, 550, t(condition(forecast["code"])), 40)
         rule(16, 594, 448)
         fact_rows(600, min(50, 174 / len(facts)))
         return
@@ -1099,7 +1216,7 @@ def draw_weather(image, draw, settings, look):
         write(400, 30, city, 32)
         icon(kind, 215, 185, 290)
         write(385, 165, degrees(forecast["now"]), 190, "lm", 400)
-        write(400, 324, condition(forecast["code"]), 40)
+        write(400, 324, t(condition(forecast["code"])), 40)
         rule(16, 356, 768)
         width = 768 / len(facts)
         for number, (name, value) in enumerate(facts):
@@ -1115,10 +1232,10 @@ def draw_weather(image, draw, settings, look):
         for number, day in enumerate(days[1:4]):
             y = 610 + number * 66
             rule(16, y - 33, 448)
-            write(16, y, date.fromisoformat(day[0]).strftime("%a %d.%m."), 24, "lm", 150)
+            write(16, y, short_day(date.fromisoformat(day[0]), t), 24, "lm", 150)
             icon(icon_kind(day[1]), 200, y, 62)
             write(250, y - 13, f"{degrees(day[2])} / {degrees(day[3])}", 28, "lm", 214)
-            write(250, y + 17, f"Rain {percent(day[4])}", 20, "lm", 214)
+            write(250, y + 17, f"{t('Rain')} {percent(day[4])}", 20, "lm", 214)
         return
     rule(16, 194, 768)
     if look["view"] == "hours":
@@ -1130,21 +1247,21 @@ def draw_weather(image, draw, settings, look):
         x = 16 + number * 260
         if number:
             rule(x - 6, 367, 1, 92)
-        write(x + 4, 381, date.fromisoformat(day[0]).strftime("%a %d.%m."), 24, "lm", 240)
+        write(x + 4, 381, short_day(date.fromisoformat(day[0]), t), 24, "lm", 240)
         icon(icon_kind(day[1]), x + 45, 427, 72)
         write(x + 92, 415, f"{degrees(day[2])} / {degrees(day[3])}", 30, "lm", 155)
-        write(x + 92, 447, f"Rain {percent(day[4])}", 20, "lm", 155)
+        write(x + 92, 447, f"{t('Rain')} {percent(day[4])}", 20, "lm", 155)
 
 
-def days_left(days):
-    return {0: "today", 1: "tomorrow"}.get(days, f"in {days} days")
+def days_left(days, t):
+    return t({0: "today", 1: "tomorrow"}.get(days, "in {} days")).format(days)
 
 
-def cell(test, column, kids):
+def cell(test, column, kids, t):
     if column == "date":
-        return date.fromisoformat(test["date"]).strftime("%a %d.%m.")
+        return short_day(date.fromisoformat(test["date"]), t)
     if column == "days":
-        return days_left((date.fromisoformat(test["date"]) - date.today()).days)
+        return days_left((date.fromisoformat(test["date"]) - date.today()).days, t)
     return kids[test["kid"]] if column == "kid" else test[column]
 
 
@@ -1240,7 +1357,7 @@ def shortened(text, font, width):
 def draw_tests(draw, kids, tests, look, screen):
     """Returns what the page needs to move the parts: {"title", "all" or kid number: (box, place)}."""
     look, tests, parts = TESTS_LOOK | look, upcoming_tests(tests), {}
-    moves = moves_of(look, screen)
+    moves, t = moves_of(look, screen), language(look)
     title_font, title, line_height = title_lines(look, screen)
     if title:
         width, height = math.ceil(max(width_of(line, title_font) for line in title)), len(title) * line_height
@@ -1251,7 +1368,7 @@ def draw_tests(draw, kids, tests, look, screen):
             draw.text((x, y + (number + 0.5) * line_height), line, font=title_font, fill=0, anchor="lm")
         parts["title"] = (x, y, width, height), (x - EDGE, y - TOP)
     if not tests:
-        text = "No upcoming tests"
+        text = t("No upcoming tests")
         draw.text((screen[0] // 2, 220), text, font=fitted(text, 48, screen[0] - 32), fill=0, anchor="mm")
         return parts
     table, total, font = look["style"] == "table", screen[0] - 2 * EDGE, load_font(24)
@@ -1260,7 +1377,7 @@ def draw_tests(draw, kids, tests, look, screen):
     names, pad = {kid["id"]: kid["name"] for kid in kids}, 8
 
     def wanted(column):
-        texts = [cell(test, column, names) for test in tests] + ([COLUMNS[column]] if table else [])
+        texts = [cell(test, column, names, t) for test in tests] + ([t(COLUMNS[column])] if table else [])
         return math.ceil(max(width_of(text, font) for text in texts)) + 2 * pad + (0 if table else 8)
 
     lines = [look["cols"]]
@@ -1302,7 +1419,7 @@ def draw_tests(draw, kids, tests, look, screen):
             for number, line in enumerate(lines):
                 x = left
                 for column, width in zip(line, widths[number]):
-                    text = cell(test, column, names) if test else COLUMNS[column]
+                    text = cell(test, column, names, t) if test else t(COLUMNS[column])
                     write(x + pad, y + first + number * LINE_HEIGHT, text, font, width - 2 * pad + 2)
                     x += width
             y += row
@@ -1315,7 +1432,7 @@ def draw_tests(draw, kids, tests, look, screen):
                 draw.line((x, top, x, y), fill=0)
         parts[str(key)] = (left, start, width_here, y - start), move
     if more:
-        write(min(left for _, _, left, *_ in placed) + 8, end + first, f"+{more} more", font, KID_WIDTH - 8)
+        write(min(left for _, _, left, *_ in placed) + 8, end + first, t("+{} more").format(more), font, KID_WIDTH - 8)
     return parts
 
 
@@ -1348,8 +1465,9 @@ def clock(planned, expected):
     return datetime.fromtimestamp(planned).strftime("%H:%M"), f"{late:+d}" if late else ""
 
 
-def as_of(fetched):
-    return datetime.fromtimestamp(fetched).strftime("as of %H:%M" if time.time() - fetched < 12 * 3600 else "as of %d.%m. %H:%M")
+def as_of(fetched, t):
+    moment = datetime.fromtimestamp(fetched)
+    return f"{t('as of')} " + moment.strftime("%H:%M" if time.time() - fetched < 12 * 3600 else "%d.%m. %H:%M")
 
 
 def wanted_departures(look):
@@ -1371,10 +1489,47 @@ def by_direction(coming):
     return sorted(groups.items(), key=lambda row: (line_order(row[0][0]), row[0][1]))
 
 
+def dotted(draw, left, right, y):
+    draw.point([(x, y + down) for x in range(round(left), round(right), 4) for down in (0, 1)], fill=0)
+
+
+def minutes_left(expected, t):
+    """Counted from now, so it is only right when the picture is new. Rounded down: better early than late."""
+    minutes = int((expected - time.time()) // 60)
+    if minutes >= 100:
+        return datetime.fromtimestamp(expected).strftime("%H:%M")
+    return f"IN {minutes} MIN" if minutes > 0 else t("NOW")
+
+
+def filled_lines(departures):
+    """Every second line has a black badge, so two lines are easy to tell apart."""
+    return sorted({departure[2] for departure in departures}, key=line_order)[::2]
+
+
+def draw_badges(draw, left, top, width, height, departures, columns, look, filled, size):
+    """Departures side by side: the line in a badge, the minutes below it."""
+    size = min(size, height / (3.4 if look["clock"] else 2.5))
+    cell = width / columns
+    size = fitted("IN 88 MIN", max(12, int(size)), cell - size * 0.6).size
+    half = (width_of("IN 88 MIN", load_font(size)) + 4) / 2  # the outer departures end at the edges
+    y = top + (height - size * (3.2 if look["clock"] else 2.3)) / 2 + size * 0.6
+    for number, (_, expected, line, *_) in enumerate(departures[:columns]):
+        x = left + (half + number * (width - 2 * half) / (columns - 1) if columns > 1 else width / 2)
+        font = load_font(max(11, round(size * 0.72)), bold=True)
+        wide, black = max(size * 1.9, width_of(line, font) + size * 0.9), line in filled
+        draw.rounded_rectangle((x - wide / 2, y - size * 0.58, x + wide / 2, y + size * 0.58), size * 0.58,
+                               fill=0 if black else 1, outline=0, width=2)
+        draw.text((x, y + 1), line, font=font, fill=1 if black else 0, anchor="mm")
+        say(draw, x, y + size * 1.3, minutes_left(expected, language(look)), size, cell - 4, "mm")
+        if look["clock"]:
+            text = datetime.fromtimestamp(expected).strftime("%H:%M")
+            say(draw, x, y + size * 2.2, text, size * 0.7, cell - 4, "mm")
+
+
 def draw_departures(draw, look, screen):
-    portrait, right = screen == PORTRAIT, screen[0] - 16
+    portrait, right, t = screen == PORTRAIT, screen[0] - 16, language(look)
     if not look["stop"]:
-        draw.text((screen[0] // 2, 220), "Choose a stop", font=load_font(48), fill=0, anchor="mm")
+        draw.text((screen[0] // 2, 220), t("Choose a stop"), font=load_font(48), fill=0, anchor="mm")
         return
     fetched, departures = wanted_departures(look)
     split, first = look.get("split", ""), first_track(look["stop"]["id"])
@@ -1403,10 +1558,10 @@ def draw_departures(draw, look, screen):
 
     remarks = []
     if fetched and time.time() - fetched > VVS_LATE:
-        remarks.append(as_of(fetched))
+        remarks.append(as_of(fetched, t))
     if not any(sides):
         header(remarks)
-        text = "No departures found" if fetched else "No answer from VVS"
+        text = t("No departures found" if fetched else "No answer from VVS")
         draw.text((screen[0] // 2, 220), text, font=fitted(text, 40, screen[0] - 32), fill=0, anchor="mm")
         return
 
@@ -1435,10 +1590,16 @@ def draw_departures(draw, look, screen):
         size = next((size for size in (24, 22, 20, 18) if width_of(text, load_font(size)) <= width - 202), 18)
         write(left + 202, y, text, size, width - 202)
 
-    rows = look["view"] == "rows"
-    draw_entry, least, most = (draw_row, 66, 96) if rows else (draw_departure, 48, 48)
+    def draw_strip(left, width, top, height, strip):
+        draw_badges(draw, left, top + 8, width, height - 16, strip, columns, look, filled, 44)
+
+    rows, badges = look["view"] == "rows", look["view"] == "badges"
+    draw_entry, least, most = (draw_row, 66, 96) if rows else (draw_strip, 150, 198) if badges else (draw_departure, 48, 48)
     sections = [by_direction(coming) if rows else coming for coming in (sides if split else sides[:1])]
     beside, band = split == "beside" and not portrait, 34 if split else 0  # portrait has no room for two columns
+    if badges:
+        look, filled, columns = DEPARTURES_LOOK | look, filled_lines(departures), 2 if portrait or beside else 3
+        sections = [[coming[start:start + columns] for start in range(0, len(coming), columns)] for coming in sections]
 
     def plan(start):
         """(how many entries each section shows, height of one entry)"""
@@ -1458,7 +1619,7 @@ def draw_departures(draw, look, screen):
     if portrait and (remarks or left_out(shown)):  # the header has two lines then
         shown, height = plan(92)
     if left_out(shown):
-        remarks.insert(0, f"+{left_out(shown)} more directions")
+        remarks.insert(0, t("+{} more directions").format(left_out(shown)))
     top, width = header(remarks), 376 if beside else right - 16
     for number, (section, count) in enumerate(zip(sections, shown)):
         left = 16 + 392 * number if beside else 16
@@ -1469,12 +1630,14 @@ def draw_departures(draw, look, screen):
             draw.text((left + 8, y + band // 2), name, font=load_font(22), fill=1, anchor="lm")
             y += band
         for place, entry in enumerate(section[:count]):
-            if place:
+            if place and badges:
+                dotted(draw, left, left + width, y)
+            elif place:
                 draw.line((left, y, left + width - 1, y), fill=0)
             draw_entry(left, width, y, height, entry)
             y += height
         if not section:
-            write(left, y + height // 2, "No departures", 24, width)
+            write(left, y + height // 2, t("No departures"), 24, width)
             y += height
         if not beside:
             top = y
@@ -1533,16 +1696,16 @@ def block_rows(draw, w, h, look, title, entries, draw_entry, empty, count_rest=T
     for number, entry in enumerate(entries[:room - rest]):
         draw_entry(entry, top + number * step + step // 2, size)
     if rest:
-        say(draw, 0, top + (room - 1) * step + step // 2, f"+{len(entries) - room + 1} more", max(16, size * 3 // 4), w)
+        say(draw, 0, top + (room - 1) * step + step // 2, language(look)("+{} more").format(len(entries) - room + 1), max(16, size * 3 // 4), w)
 
 
-def near_day(day):
+def near_day(day, t):
     away = (day - date.today()).days
-    return {0: "Today", 1: "Tomorrow"}.get(away) or day.strftime("%a %d.%m.")
+    return t({0: "Today", 1: "Tomorrow"}[away]) if away in (0, 1) else short_day(day, t)
 
 
 def block_weather(image, draw, w, h, look, kids, tests):
-    settings = load()
+    settings, t = load(), language(look)
     forecast, _, days = weather_now(settings)
 
     def icon(code, is_day, x, y, size):
@@ -1550,13 +1713,13 @@ def block_weather(image, draw, w, h, look, kids, tests):
         image.paste(0, (round(x - mask.width / 2), round(y - mask.height / 2)), mask)
 
     if not days:
-        say(draw, 0, h / 2, "No weather data", 26, w)
+        say(draw, 0, h / 2, t("No weather data"), 26, w)
         return
     if look["style"] == "days":
         third = w / 3
         for number, day in enumerate(days[1:4]):
             x, size = (number + 0.5) * third, min(h * 0.19, w / 17)
-            say(draw, x, h * 0.13, date.fromisoformat(day[0]).strftime("%a %d.%m."), size, third - 6, "mm")
+            say(draw, x, h * 0.13, short_day(date.fromisoformat(day[0]), t), size, third - 6, "mm")
             icon(day[1], 1, x, h * 0.5, min(h * 0.52, third * 0.83))
             say(draw, x, h * 0.87, f"{degrees(day[2])} / {degrees(day[3])}", size, third - 6, "mm")
         return
@@ -1565,12 +1728,12 @@ def block_weather(image, draw, w, h, look, kids, tests):
     icon(forecast["code"], forecast["is_day"], side / 2, h / 2, side)
     say(draw, side + 8, h * 0.38, degrees(forecast["now"]), min(h * 0.55, part * 0.34), part - side - 8)
     late = time.time() - float(settings["fetched"]) > WEATHER_LATE
-    say(draw, side + 8, h * 0.8, f"as of {forecast['time'][11:16]}" if late else condition(forecast["code"]),
+    say(draw, side + 8, h * 0.8, f"{t('as of')} {forecast['time'][11:16]}" if late else t(condition(forecast["code"])),
         max(16, h * 0.15), part - side - 12)
     if look["style"] == "today":
         left, third = round(part + 8), h / 3
-        facts = (("Today", f"{degrees(days[0][2])} / {degrees(days[0][3])}"), ("Rain", percent(days[0][4])),
-                 ("Wind", wind_speed(forecast)))
+        facts = ((t("Today"), f"{degrees(days[0][2])} / {degrees(days[0][3])}"), (t("Rain"), percent(days[0][4])),
+                 (t("Wind"), wind_speed(forecast)))
         for number, (name, value) in enumerate(facts):
             y = (number + 0.5) * third
             say(draw, left, y, name, min(24, h * 0.17), (w - left) * 0.38)
@@ -1580,13 +1743,14 @@ def block_weather(image, draw, w, h, look, kids, tests):
 
 
 def block_trains(image, draw, w, h, look, kids, tests):
+    t = language(look)
     if not look["stop"]:
-        say(draw, 0, h / 2, "Choose a stop", 26, w)
+        say(draw, 0, h / 2, t("Choose a stop"), 26, w)
         return
     fetched, departures = wanted_departures(look)
     coming, title = [entry[:4] for entry in departures], look["stop"]["name"]
     if fetched and time.time() - fetched > VVS_LATE:
-        title += f" ({as_of(fetched)})"
+        title += f" ({as_of(fetched, t)})"
 
     def badge(x, y, line, size):
         """Returns where the text after it starts."""
@@ -1613,8 +1777,18 @@ def block_trains(image, draw, w, h, look, kids, tests):
             time_at(w - size * 4 * (count - number), y, planned, expected, size)
         say(draw, start, y, text, size, w - size * 4 * count - start - 8, same_size=True)
 
-    empty = "No departures found" if fetched else "No answer from VVS"
-    if look["style"] == "rows":
+    empty = t("No departures found" if fetched else "No answer from VVS")
+    if look["style"] == "badges" and coming:
+        size, top = BLOCK_TEXT[look["text"]], 0
+        if look["head"]:
+            say(draw, 0, size * 3 // 4, title, size, w)
+            top = size * 3 // 2
+            dotted(draw, 0, w, top)
+            top += 4
+        needed = width_of("IN 88 MIN", load_font(size)) + size * 0.6
+        columns = min(3, max(1, int(w // needed)))
+        draw_badges(draw, 0, top, w, h - top, coming, columns, {"clock": False} | look, filled_lines(coming), size)
+    elif look["style"] == "rows":
         block_rows(draw, w, h, look, title, by_direction(coming), direction, empty)
     else:
         block_rows(draw, w, h, look, title, coming, one, empty, count_rest=False)
@@ -1622,55 +1796,63 @@ def block_trains(image, draw, w, h, look, kids, tests):
 
 def block_tests(image, draw, w, h, look, kids, tests):
     names = {kid["id"]: kid["name"] for kid in kids}
-    only = names.get(look["kid"])
+    only, t = names.get(look["kid"]), language(look)
 
     def row(test, y, size):
-        say(draw, 0, y, near_day(date.fromisoformat(test["date"])), size, w, same_size=True)
+        say(draw, 0, y, near_day(date.fromisoformat(test["date"]), t), size, w, same_size=True)
         text = test["subject"] if look["kid"] else f"{names[test['kid']]}: {test['subject']}"
         say(draw, size * 6.1, y, text, size, w - size * 6.1, same_size=True)
 
     coming = [test for test in upcoming_tests(tests) if look["kid"] in (0, test["kid"])]
-    block_rows(draw, w, h, look, f"Tests: {only}" if only else "School tests", coming, row, "No upcoming tests")
+    block_rows(draw, w, h, look, t("Tests: {}").format(only) if only else t("School tests"),
+               coming, row, t("No upcoming tests"))
 
 
 def block_date(image, draw, w, h, look, kids, tests):
     day = date.today()
-    name, month, week = day.strftime("%A"), day.strftime("%B"), f"eek {day.isocalendar().week}"
+    name, number, week = language(look)(day.strftime("%A")), str(day.day), day.isocalendar().week
+    if look.get("lang") == "de":
+        number, month = f"{day.day:02}", f"{GERMAN_MONTHS[day.month - 1]} {day.year}"
+        week, with_week = f"KW {week}", f"{month}, KW {week}"
+    else:
+        month = day.strftime("%B")
+        week, with_week = f"Week {week}", f"{month}, week {week}"
     if look["style"] == "sheet":
         draw.rectangle((0, 0, w - 1, h * 0.24), fill=0)
         say(draw, w / 2, h * 0.12, name, h * 0.16, w - 12, "mm", fill=1)
-        say(draw, w / 2, h * 0.53, str(day.day), h * 0.46, w - 12, "mm")
-        say(draw, w / 2, h * 0.88, f"{month}, w{week}" if look["week"] else month, h * 0.13, w - 12, "mm")
+        say(draw, w / 2, h * 0.53, number, h * 0.46, w - 12, "mm")
+        say(draw, w / 2, h * 0.88, with_week if look["week"] else month, h * 0.13, w - 12, "mm")
         return
     size = min(h * 0.72, 60)
     beside = size * 3.2 if look["week"] else 0
-    say(draw, 0, h / 2, f"{name}, {day.day} {month}", size, w - beside - 8)
+    say(draw, 0, h / 2, f"{name}, {number} {month}", size, w - beside - 8)
     if look["week"]:
-        say(draw, w - 1, h / 2, f"W{week}", size * 0.6, beside, "rm")
+        say(draw, w - 1, h / 2, week, size * 0.6, beside, "rm")
 
 
 def block_countdown(image, draw, w, h, look, kids, tests):
-    event = look["event"] or "the event"
+    t = language(look)
+    event = look["event"] or t("the event")
     if not look["day"]:
-        say(draw, 0, h / 2, "Choose a date", 26, w)
+        say(draw, 0, h / 2, t("Choose a date"), 26, w)
         return
     left = (date.fromisoformat(look["day"]) - date.today()).days
-    unit = "day" if left == 1 else "days"
+    unit = t("day until" if left == 1 else "days until")
     if look["style"] == "line" or left <= 0:
-        text = f"{left} {unit} until {event}" if left > 0 else f"{event} is over" if left else f"Today: {event}"
+        text = f"{left} {unit} {event}" if left > 0 else t("{} is over" if left else "Today: {}").format(event)
         say(draw, 0, h / 2, text[0].upper() + text[1:], min(h * 0.6, 44), w)
         return
     font = fitted(str(left), max(12, round(h * 0.74)), w * 0.42)
     draw.text((0, h * 0.47), str(left), font=font, fill=0, anchor="lm")
     start = width_of(str(left), font) + 14
-    say(draw, start, h * 0.32, f"{unit} until", min(28, h * 0.24), w - start)
+    say(draw, start, h * 0.32, unit, min(28, h * 0.24), w - start)
     say(draw, start, h * 0.64, event, min(40, h * 0.32), w - start)
 
 
-def late_calendars(calendars):
+def late_calendars(calendars, t):
     """The remark for the heading if a calendar with a link has not answered for a long time."""
     times = [entry["fetched"] for entry in calendars if entry["link"]]
-    return f" ({as_of(min(times))})" if times and time.time() - min(times) > CALENDAR_LATE else ""
+    return f" ({as_of(min(times), t)})" if times and time.time() - min(times) > CALENDAR_LATE else ""
 
 
 def agenda(calendars, last):
@@ -1685,14 +1867,14 @@ def agenda(calendars, last):
 
 
 def block_waste(image, draw, w, h, look, kids, tests):
-    calendars = stored_calendars("waste")
+    calendars, t = stored_calendars("waste"), language(look)
     entries = [(day, title) for day, _, title in agenda(calendars, date.max) if title not in look["off"]]
-    empty = "No dates left" if calendars else "Add the waste dates"
+    empty = t("No dates left" if calendars else "Add the waste dates")
     if look["style"] == "list":
         def row(entry, y, size):
-            say(draw, 0, y, near_day(entry[0]), size, w, same_size=True)
+            say(draw, 0, y, near_day(entry[0], t), size, w, same_size=True)
             say(draw, size * 6.1, y, entry[1], size, w - size * 6.1, same_size=True)
-        block_rows(draw, w, h, look, "Waste collection" + late_calendars(calendars), entries, row, empty, count_rest=False)
+        block_rows(draw, w, h, look, t("Waste collection") + late_calendars(calendars, t), entries, row, empty, count_rest=False)
         return
     if not entries:
         say(draw, 0, h / 2, empty, 26, w)
@@ -1707,18 +1889,18 @@ def block_waste(image, draw, w, h, look, kids, tests):
         draw.ellipse((x + s * (wheel - 0.08), y + s * 0.84, x + s * (wheel + 0.08), y + s), fill=0)
     bins = ", ".join(dict.fromkeys(title for other, title in entries if other == day))
     say(draw, s + 10, h * 0.32, bins, min(40, h * 0.42), w - s - 10)
-    say(draw, s + 10, h * 0.74, near_day(day) + late_calendars(calendars), min(28, h * 0.32), w - s - 10)
+    say(draw, s + 10, h * 0.74, near_day(day, t) + late_calendars(calendars, t), min(28, h * 0.32), w - s - 10)
 
 
 def block_calendar(image, draw, w, h, look, kids, tests):
-    every = stored_calendars("calendar")
+    every, t = stored_calendars("calendar"), language(look)
     calendars, only_today = [entry for entry in every if entry["id"] not in look["off"]], look["style"] == "today"
 
     def row(entry, y, size):
         day, clock_time, title = entry
         x = 0
         if not only_today:
-            say(draw, 0, y, near_day(day), size, w, same_size=True)
+            say(draw, 0, y, near_day(day, t), size, w, same_size=True)
             x = size * 6.1
         if clock_time:
             say(draw, x, y, clock_time, size, w, same_size=True)
@@ -1726,8 +1908,18 @@ def block_calendar(image, draw, w, h, look, kids, tests):
         say(draw, x, y, title, size, w - x, same_size=True)
 
     entries = agenda(calendars, date.today() + timedelta(days=0 if only_today else AGENDA_DAYS))
-    block_rows(draw, w, h, look, ("Today" if only_today else "Family calendar") + late_calendars(calendars), entries, row,
-               "Nothing planned" if calendars else "Choose a calendar" if every else "Add a calendar")
+    block_rows(draw, w, h, look, t("Today" if only_today else "Family calendar") + late_calendars(calendars, t), entries, row,
+               t("Nothing planned" if calendars else "Choose a calendar" if every else "Add a calendar"))
+
+
+def block_shopping(image, draw, w, h, look, kids, tests):
+    def row(thing, y, size):
+        side = round(size * 0.7)
+        draw.rectangle((1, y - side // 2, 1 + side, y - side // 2 + side), outline=0, width=2)
+        say(draw, side + size // 2, y, thing["name"], size, w - side - size // 2, same_size=True)
+
+    t = language(look)
+    block_rows(draw, w, h, look, t("Shopping"), shopping_list()["items"], row, t("Nothing to buy"))
 
 
 def draw_block(item, size, kids, tests):
@@ -1735,14 +1927,17 @@ def draw_block(item, size, kids, tests):
     image, look = Image.new("1", size, 1), item["look"]
     draw, (w, h) = ImageDraw.Draw(image), size
     side = 12 if look["frame"] == "box" else 0
-    top = 6 if look["frame"] == "top" else min(side, h // 6)
+    top = 6 if look["frame"] in ("top", "dots") else min(side, h // 6)
     inner = Image.new("1", (w - 2 * side, h - top - (top if side else 0)), 1)
     paint = {"weather": block_weather, "trains": block_trains, "tests": block_tests, "date": block_date,
-             "countdown": block_countdown, "waste": block_waste, "calendar": block_calendar}[item["kind"]]
+             "countdown": block_countdown, "waste": block_waste, "calendar": block_calendar,
+             "shopping": block_shopping}[item["kind"]]
     paint(inner, ImageDraw.Draw(inner), *inner.size, look, kids, tests)
     image.paste(inner, (side, top))
     if side:
         draw.rectangle((0, 0, w - 1, h - 1), outline=0, width=2)
+    elif look["frame"] == "dots":
+        dotted(draw, 0, w, 0)
     elif top:
         draw.rectangle((0, 0, w - 1, 1), fill=0)
     return image
@@ -1812,7 +2007,10 @@ def render(slide, kids, tests, portrait=False):
         draw_free(image, draw, slide, kids, tests)
 
     small = load_font(12)
-    updated = datetime.now().strftime("Updated %d.%m.%Y %H:%M")
+    looks = [slide["look"]] if "look" in slide else [item["look"] for item in slide["items"] if item["kind"] in BLOCKS]
+    # the line below is in German when everything above it is
+    same = language(looks[0] if looks and all(look.get("lang") == "de" for look in looks) else {})
+    updated = f"{same('Updated')} {datetime.now():%d.%m.%Y %H:%M}"
     draw.rectangle((2, height - 17, 10 + draw.textlength(updated, font=small), height - 1), fill=1)  # readable on pictures
     draw.text((6, height - 8), updated, font=small, fill=0, anchor="lm")
     if settings["battery"]:  # empty until the device reports for the first time
@@ -1905,6 +2103,10 @@ class Handler(BaseHTTPRequestHandler):
         url = urlsplit(self.path)
         if url.path == "/":
             self.reply("text/html; charset=utf-8", PAGE)
+        elif url.path == "/shopping":
+            self.reply("text/html; charset=utf-8", SHOPPING_PAGE)
+        elif url.path == "/shopping/items":
+            self.answer(shopping_list())
         elif url.path == "/state":
             self.answer(state())
         elif url.path == "/preview.png":
@@ -1934,7 +2136,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         actions = {"/save": save, "/preview": preview, "/city": set_city, "/stops": find_stops, "/upload": add_picture,
-                   "/calendar": add_calendar, "/forget": remove_calendar}
+                   "/calendar": add_calendar, "/forget": remove_calendar,
+                   "/shopping/add": add_thing, "/shopping/tick": tick_thing, "/shopping/say": say_things}
         if self.path not in actions:
             self.answer({"error": "Unknown address."}, 404)
             return
@@ -1964,7 +2167,9 @@ class Handler(BaseHTTPRequestHandler):
             print(f"{self.path}: {type(error).__name__}", flush=True)  # no content: it can hold names
             self.answer({"error": "The page sent something unexpected. Reload the page."}, 400)
             return
-        if self.path != "/save":
+        if self.path == "/shopping/say":
+            self.reply("text/plain; charset=utf-8", result.encode())
+        elif self.path != "/save":
             self.answer(result)
         elif result is None:
             self.answer({"error": "Changed on another device."}, 409)
