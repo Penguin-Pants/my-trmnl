@@ -1,5 +1,6 @@
 import os
 import time
+import tracemalloc
 import unittest
 from datetime import date
 
@@ -80,6 +81,15 @@ class IcalTest(unittest.TestCase):
         for day in ("20270328", "20271031"):
             [event] = self.read((f"DTSTART;TZID=Europe/Berlin:{day}T013000", f"DTEND;TZID=Europe/Berlin:{day}T043000"))
             self.assertEqual((event[0][11:], event[1][11:]), ("01:30:00", "04:30:00"), day)
+
+    def test_many_series_do_not_fill_the_memory(self):
+        series = [("DTSTART;VALUE=DATE:20270101", "RRULE:FREQ=DAILY", f"SUMMARY:{number:03}") for number in range(300)]
+        tracemalloc.start()
+        self.addCleanup(tracemalloc.stop)
+        events = self.read(*series)
+        self.assertLess(tracemalloc.get_traced_memory()[1], 8_000_000)
+        self.assertEqual(len(events), ical.MAX_EVENTS)
+        self.assertEqual((events[0][0], events[-1][0], events[-1][3]), ("2027-01-01", "2027-01-10", "299"))
 
     def test_rules(self):
         day = ";VALUE=DATE:"

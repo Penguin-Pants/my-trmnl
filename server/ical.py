@@ -1,5 +1,6 @@
 """Reads the events of an iCalendar file (RFC 5545), as Google Calendar and the city of Stuttgart send it."""
 import calendar
+import heapq
 import re
 from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
@@ -32,7 +33,11 @@ def read_events(text, first, last):
         if (start.date() if isinstance(start, datetime) else start) < OLDEST:
             continue
         found.append((number, event, start, length))
-    result = []
+    # only the earliest ones stay in memory: a small file can repeat many events every day
+    return heapq.nsmallest(MAX_EVENTS, days_of(found, changed, first, last), key=lambda entry: (entry[0], entry[3]))
+
+
+def days_of(found, changed, first, last):
     for number, event, start, length in found:
         if event.get("STATUS", [({}, "")])[0][1].upper() == "CANCELLED":
             continue
@@ -46,11 +51,9 @@ def read_events(text, first, last):
                     continue
                 begin, end = local(moment), local(instant(moment) + length)  # real hours, also when the clock changes
                 if day_of(end) >= first and day_of(begin) <= last:
-                    result.append([begin.isoformat(), end.isoformat(), not isinstance(start, datetime), title or "Busy"])
+                    yield [begin.isoformat(), end.isoformat(), not isinstance(start, datetime), title or "Busy"]
         except (ValueError, OverflowError):
             continue
-    result.sort(key=lambda entry: (entry[0], entry[3]))
-    return result[:MAX_EVENTS]
 
 
 def events_of(text):
