@@ -37,6 +37,9 @@ DEFAULTS = {"message": "Write a message on the web page.", "size": "medium", "mi
             "lat": "48.78232", "lon": "9.17702", "forecast": "", "fetched": "0"}
 MAX_KIDS, MAX_TESTS, MAX_SLIDES, MAX_ITEMS = 8, 200, 60, 30
 MAX_ID = 2**53 - 1  # the largest whole number that a browser keeps exactly
+# the server has no German locale
+GERMAN_DAYS = ("Montag", "Dienstag", "Mittwoch", "Donnerstag", "Freitag", "Samstag", "Sonntag")
+GERMAN_MONTHS = ("Jan.", "Feb.", "März", "Apr.", "Mai", "Juni", "Juli", "Aug.", "Sep.", "Okt.", "Nov.", "Dez.")
 COLUMNS = {"date": "Date", "days": "Days left", "subject": "Subject", "note": "Note", "kid": "Kid"}
 KID_GAPS = {"None": 0, "Small": 12, "Medium": 24, "Large": 48}
 NAME_HEIGHT = 38  # name of a kid
@@ -78,9 +81,6 @@ BLOCKS = {  # kind: (styles, first settings)
     "countdown": (("big", "line"), {"style": "big", "event": "", "day": ""}),
     "waste": (("next", "list"), {"style": "next", "off": []} | LIST_LOOK),
     "calendar": (("today", "days"), {"style": "days", "off": []} | LIST_LOOK)}
-# the server has no German locale
-GERMAN_DAYS = ("Montag", "Dienstag", "Mittwoch", "Donnerstag", "Freitag", "Samstag", "Sonntag")
-GERMAN_MONTHS = ("Jan.", "Feb.", "März", "Apr.", "Mai", "Juni", "Juli", "Aug.", "Sep.", "Okt.", "Nov.", "Dez.")
 BLOCK_FRAMES = ("none", "box", "top")
 BLOCK_TEXT = {"small": 20, "medium": 26, "large": 34}
 BLOCK_ROOM = {"land": (800, 448), "port": (480, 768)}  # the lines below belong to "Updated" and the battery
