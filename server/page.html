@@ -198,18 +198,18 @@ const FACTS = { feels: "Feels like", rain: "Chance of rain", wind: "Wind", sun: 
 const TESTS_LOOK = { style: "list", gap: "Medium", rows: "Normal", side: false, cols: ["date", "days", "subject", "note"],
   title: "", moves: { landscape: {}, portrait: {} } };
 const WEATHER_LOOK = { view: "full", show: Object.keys(FACTS) };
-const BOARDS = { rows: "One row per direction", list: "One list by time" };
+const BOARDS = { rows: "One row per direction", list: "One list by time", badges: "Badges with minutes" };
 const SPLITS = { "": "All together", below: "One below the other", beside: "Side by side" };
 const SIDES = ["Towards Hauptbahnhof", "Away from Hauptbahnhof"];
-const DEPARTURES_LOOK = { view: "rows", stop: null, lines: [], split: "", sides: SIDES };
+const DEPARTURES_LOOK = { view: "rows", stop: null, lines: [], clock: false, split: "", sides: SIDES };
 
 // Small blocks. The server checks and draws them: its BLOCKS and BLOCK_ROOM must match.
 const LISTED = { text: "medium", head: true };
 const BLOCKS = {
   weather: { name: "Weather", help: "Now, today or the next days", styles: { now: "Now", today: "Now and today", days: "Next 3 days" },
     sizes: [[192, 96], [368, 128], [480, 208]], look: { style: "today" } },
-  trains: { name: "Next trains", help: "U-Bahn from your stop", styles: { list: "List by time", rows: "One row per direction" },
-    sizes: [[320, 128], [384, 224], [480, 304]], look: { style: "list", stop: null, lines: [], ...LISTED } },
+  trains: { name: "Next trains", help: "U-Bahn from your stop", styles: { list: "List by time", rows: "One row per direction", badges: "Badges with minutes" },
+    sizes: [[320, 128], [384, 224], [480, 304]], look: { style: "list", stop: null, lines: [], clock: false, ...LISTED } },
   tests: { name: "School tests", help: "The next tests", styles: { list: "List" },
     sizes: [[320, 112], [368, 176], [560, 240]], look: { style: "list", kid: 0, ...LISTED } },
   date: { name: "Date", help: "Weekday, date and week", styles: { line: "One line", sheet: "Calendar sheet" },
@@ -223,7 +223,8 @@ const BLOCKS = {
   shopping: { name: "Shopping list", help: "What you still need to buy", styles: { list: "List" },
     sizes: [[240, 128], [288, 224], [368, 432]], look: { style: "list", ...LISTED } },
 };
-const FRAMES = { none: "None", box: "Box", top: "Line on top" }, TEXTS = { small: "Small", medium: "Medium", large: "Large" };
+const FRAMES = { none: "None", box: "Box", top: "Line on top", dots: "Dotted line on top" }, TEXTS = { small: "Small", medium: "Medium", large: "Large" };
+const STRIP = [[368, 80], [480, 96], [768, 112]];  // sizes of "Next trains" with badges side by side
 const ROOM = { land: [800, 448], port: [480, 768] }, LEAST = [96, 32], STEP = 16;  // the grid has 50 x 30 squares of 16 dots
 const snap = value => Math.round(value / STEP) * STEP;
 
@@ -356,12 +357,13 @@ function replace(data) {
 
 // Ask the server for the picture of a slide, one at a time. The selected slide goes first,
 // and while you drag or type only the newest state is drawn.
+const counts = entry => entry.look?.view === "badges" || entry.items?.some(part => part.look?.style === "badges");
 const keyOf = entry => JSON.stringify([doc.portrait, entry.type, entry.photo, entry.crop, entry.items, entry.look,
   has(entry, "tests") && [doc.kids, doc.tests], entry.items?.length && inDays(0), entry.type === "tests" && inDays(0),
   has(entry, "weather") && [info.place, info.fetched],
   (has(entry, "calendar") || has(entry, "waste")) && [info.calendars, new Date().getHours()],
   has(entry, "shopping") && info.shopping,
-  (has(entry, "departures") || has(entry, "trains")) && Math.floor(Date.now() / 3e5)]);  // new departures every 5 minutes
+  (has(entry, "departures") || has(entry, "trains")) && Math.floor(Date.now() / (counts(entry) ? 6e4 : 3e5))]);  // new departures every 5 minutes, or every minute
 let drawing = false;
 async function drawPictures() {
   if (drawing) return;
@@ -466,7 +468,7 @@ function keep(box, key = shape()) {
   }
   return box;
 }
-const sized = (kind, size) => { const [width, height] = BLOCKS[kind].sizes[size]; return [Math.min(width, ROOM[shape()][0] - 2 * STEP), height]; };
+const sized = ({ kind, look }, size) => { const [width, height] = (look.style === "badges" ? STRIP : BLOCKS[kind].sizes)[size]; return [Math.min(width, ROOM[shape()][0] - 2 * STEP), height]; };
 
 // the first free place from the top left for the first of these sizes that fits, or else the middle
 function spot(items, sizes, key) {
@@ -711,9 +713,15 @@ function directionList(look) {
     : '<p class="soft">No U-Bahn directions yet. VVS may not have answered, or the stop has no U-Bahn now.</p>');
 }
 
+const badgeHelp = look => `<label class="pick"><input type="checkbox" data-flag="clock" ${look.clock ? "checked" : ""}>Show the clock time below the minutes</label>
+  <p class="soft">The screen counts the minutes when it updates, and then they stand still. It updates every ${doc.minutes} min, so ${doc.minutes > 5
+    ? "the minutes can be old. Show the clock time too, or set a shorter time above" : "they stay close"}.</p>
+  <p class="soft">Badges show no direction. In the list below, untick the directions that you do not need.</p>`;
+
 function departuresPanel(entry) {
   const look = entry.look;
   return `<h2>U-Bahn departures</h2><div class="gap">${group("Style", choice("view", Object.entries(BOARDS), look.view))}
+      ${look.view === "badges" ? badgeHelp(look) : ""}
       ${group("Two sides of the track", choice("split", Object.entries(SPLITS), look.split || ""))}
       ${look.split === "beside" && doc.portrait ? '<p class="soft">Side by side needs landscape. In portrait the sides stay one below the other.</p>' : ""}
       ${look.split ? sidesOf(look).map((side, place) => `<label>Heading ${place + 1}<input data-head="${place}" maxlength="40" autocomplete="off" value="${esc(side)}"></label>`).join("")
@@ -750,7 +758,7 @@ function calendarPanel(kind, look) {
 function blockPanel(part) {
   const { look, kind } = part, { name, styles } = BLOCKS[kind], box = part[shape()];
   const flag = (key, text) => `<label class="pick"><input type="checkbox" data-flag="${key}" ${look[key] ? "checked" : ""}>${text}</label>`;
-  const sizes = Object.values(TEXTS).map((text, number) => { const [width, height] = sized(kind, number);
+  const sizes = Object.values(TEXTS).map((text, number) => { const [width, height] = sized(part, number);
     return button("fit", text, `data-value="${number}" ${pressed(box[2] === width && box[3] === height)}`); }).join("");
   return `<h2>${name}</h2><div class="gap">`
     + (kind === "countdown" ? `<label>Event<input id="event" maxlength="40" autocomplete="off" placeholder="Vacation" value="${esc(look.event)}"></label>
@@ -759,6 +767,7 @@ function blockPanel(part) {
     + (kind === "tests" ? group("Kids", choice("kid", [["0", "All kids"], ...doc.kids.map(kid => [String(kid.id), esc(kid.name)])], look.kid)) : "")
     + group("Size of the block", `<div class="bar">${sizes}</div>`)
     + ("text" in look && !(kind === "waste" && look.style === "next") ? group("Size of the text", choice("text", Object.entries(TEXTS), look.text)) + flag("head", "Show a heading") : "")
+    + (look.style === "badges" ? badgeHelp(look) : "")
     + (kind === "date" ? group("Language", choice("lang", [["en", "English"], ["de", "German"]], look.lang || "en")) + flag("week", "Show the week number") : "")
     + group("Border", choice("frame", Object.entries(FRAMES), look.frame || "none"))
     + `<div class="bar">${button("twin", "Duplicate")}${button("removeItem", "Delete", 'class="bad"')}</div></div>`
@@ -866,9 +875,12 @@ $("files").onchange = async event => {
 
 const setLook = values => change(() => Object.assign(chosen()?.look || slide().look, values));
 function styleBlock(part, name, value) {
+  const old = part.look.style, turned = name === "style" && value !== old && [old, value].includes("badges");  // a strip or a list
+  if (turned) part.look.head = old === "badges";
   part.look[name] = name === "kid" ? Number(value) : value;
   const size = name !== "style" ? undefined : part.kind === "waste" ? BLOCKS.waste.sizes[value === "list" ? 2 : 1]
-    : part.kind === "date" ? value === "sheet" ? [192, 192] : BLOCKS.date.sizes[1] : undefined;
+    : part.kind === "date" ? value === "sheet" ? [192, 192] : BLOCKS.date.sizes[1]
+    : turned ? old === "badges" ? BLOCKS.trains.sizes[1] : STRIP[2] : undefined;
   if (size) for (const key of ["land", "port"]) { [part[key][2], part[key][3]] = size; part[key][2] = Math.min(size[0], ROOM[key][0] - 2 * STEP); keep(part[key], key); }
 }
 async function calendars(path, data, done) {
@@ -916,7 +928,7 @@ const actions = {
   block: element => { const kind = element.dataset.value; $("add").hidden = true; addBlock(kind, { ...copy(BLOCKS[kind].look), frame: "none" }, [BLOCKS[kind].sizes[1], BLOCKS[kind].sizes[0]]); },
   choose: element => { item = Number(element.dataset.id); render(); },
   twin: () => { const part = chosen(); addBlock(part.kind, copy(part.look), [part[shape()].slice(2)]); },
-  fit: element => change(() => { const part = chosen(), box = part[shape()]; [box[2], box[3]] = sized(part.kind, Number(element.dataset.value)); keep(box); }),
+  fit: element => change(() => { const part = chosen(), box = part[shape()]; [box[2], box[3]] = sized(part, Number(element.dataset.value)); keep(box); }),
   forget: async element => {
     const id = Number(element.dataset.id);
     if (forgetting !== id) { forgetting = id; return side(); }  // no Undo: the server is the only one that knows the link

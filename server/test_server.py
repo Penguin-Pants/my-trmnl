@@ -905,7 +905,7 @@ class ServerTest(unittest.TestCase):
         self.board(ride(-5), ride(5, late=3), ride(9, "U91", "Nordstadt"))
         own = [{"line": "U92", "to": "Messe", "text": "Messe (über Hbf)", "show": True, "side": 0},
                {"line": "U91", "to": "Nordstadt", "text": "", "show": False, "side": 2}]
-        for view in server.DEPARTURE_VIEWS:
+        for view in ("rows", "list"):  # badges show no direction
             texts = self.words(self.departures_slide(view=view))
             self.assertTrue({"Messe", "Nordstadt", "U91", "+3"} <= set(texts), texts)
             texts = self.words(self.departures_slide(view=view, lines=own))
@@ -936,7 +936,7 @@ class ServerTest(unittest.TestCase):
             return [text for text in texts if text in ("Rein", "Raus", "Messe", "Nordstadt", "Westbad", "Kurzweg", "No departures")]
         render = server.render
         own = [{"line": "U91", "to": "Kurzweg", "text": "", "show": True, "side": 1}]
-        for view in server.DEPARTURE_VIEWS:
+        for view in ("rows", "list"):  # badges show no direction
             for portrait in (False, True):
                 for split in ("below", "beside"):
                     texts = order(portrait, view=view, split=split)
@@ -1003,6 +1003,25 @@ class ServerTest(unittest.TestCase):
         for look in ({"stop": {"id": "a&b=c", "name": "x"}}, {"stop": {"id": "a", "name": ""}}, {"view": "x"},
                      {"lines": [entry, entry]}, {"lines": [entry | {"text": "x" * 61}]}, {"lines": [entry] * 101}):
             self.refused_save(slides=[self.departures_slide(**look)])
+
+    def test_badges_show_the_minutes_of_the_chosen_directions(self):
+        self.board(ride(0), ride(4, "U91", "Nord"), ride(4, late=2), ride(10), ride(130))
+        lines = [{"line": "U91", "to": "Nord", "text": "", "show": False, "side": 0}]
+        for slide in (self.departures_slide(view="badges", lines=lines),
+                      self.block_slide(self.block("trains", style="badges", stop=STOP, lines=lines, land=[16, 320, 768, 112]))):
+            words = self.words(slide)
+            self.assertEqual([word for word in words if word == "JETZT" or word.startswith("IN ")][:3], ["JETZT", "IN 6 MIN", "IN 10 MIN"])
+            self.assertNotIn("U91", words)
+            self.assertNotIn("IN 130 MIN", words)  # a clock time from 100 minutes on
+            look = slide.get("look") or slide["items"][0]["look"]
+            before = len(words)
+            look["clock"] = True
+            self.assertGreater(len(self.words(slide)), before)
+            old = {key: value for key, value in look.items() if key != "clock"}  # saved by an older version
+            if "view" in look:
+                self.assertFalse(server.check_departures(old)["clock"])
+            else:
+                self.assertFalse(server.check_block(slide["items"][0] | {"look": old})["look"]["clock"])
 
     def test_spare_departures_and_forgotten_stops(self):
         self.save(slides=[self.text_slide(1), self.departures_slide()])
