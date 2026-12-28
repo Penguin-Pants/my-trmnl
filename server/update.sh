@@ -6,7 +6,7 @@
 set -euo pipefail
 
 SOURCE=https://codeload.github.com/Penguin-Pants/my-trmnl/tar.gz/refs/heads/main
-PAGE=http://127.0.0.1:8080/
+STATE=http://127.0.0.1:8080/state  # unlike the page itself, this reads the database
 
 allow_key() {
   local key line file=~/.ssh/authorized_keys
@@ -35,14 +35,14 @@ volume() {  # the name of the volume that holds the data
 
 answers() {
   for _ in {1..30}; do
-    curl -fs -o /dev/null --max-time 5 "$PAGE" && return
+    curl -fs -o /dev/null --max-time 5 "$STATE" && return
     sleep 1
   done
   return 1
 }
 
 put_back() {  # the files from before the update
-  cp --remove-destination "$1"/* . 2> /dev/null || true
+  cp -r --remove-destination "$1"/* . 2> /dev/null || true
 }
 
 update() {
@@ -65,10 +65,14 @@ update() {
   before=$(volume)
   for file in "$work"/new/*; do
     file=${file##*/}
-    [ ! -e "$file" ] || cp -p "$file" "$work/old/"
+    [ ! -e "$file" ] || cp -rp "$file" "$work/old/"
   done
   # --remove-destination: bash still reads the old update.sh while the new one is put in place
-  cp --remove-destination "$work"/new/* .
+  if ! cp -r --remove-destination "$work"/new/* .; then
+    put_back "$work/old"
+    echo "UPDATE FAILED. The new files could not be copied, so nothing changed on the running server." >&2
+    return 1
+  fi
 
   if ! docker compose build --quiet; then
     put_back "$work/old"

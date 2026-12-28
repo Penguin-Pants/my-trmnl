@@ -20,7 +20,8 @@ case "$*" in
 esac
 """
 CURL = r"""#!/bin/bash
-[[ "$*" == *codeload* ]] || { ! grep -q silent server.py; exit; }
+[[ "$*" == *codeload* ]] || {
+  [[ "$*" == */state* ]] && ! grep -q silent server.py; exit; }
 while [ "$1" != -o ]; do shift; done
 cp "$STUBS/new.tar.gz" "$2"
 """
@@ -52,6 +53,8 @@ class UpdateTests(unittest.TestCase):
         (new / "server" / "server.py").write_text(server)
         for name, text in files.items():
             (new / "server" / name.replace("_", ".")).write_text(text)
+        (new / "server" / "assets").mkdir()
+        (new / "server" / "assets" / "style.css").write_text(server)
         (new / "README.md").write_text("not for the server")
         with tarfile.open(self.stubs / "new.tar.gz", "w:gz") as archive:
             archive.add(new, "my-trmnl-main")
@@ -66,6 +69,7 @@ class UpdateTests(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual((self.app / "server.py").read_text(), "new")
         self.assertEqual((self.app / "extra.py").read_text(), "block")
+        self.assertEqual((self.app / "assets" / "style.css").read_text(), "new")
         self.assertFalse((self.app / "README.md").exists())
         self.assertIn("compose build --quiet\ncompose up -d\n", self.calls())
         self.assertNotIn("down", self.calls())
@@ -91,6 +95,15 @@ class UpdateTests(unittest.TestCase):
         self.assertIn("nothing changed on the running server", done.stderr)
         self.assertEqual((self.app / "server.py").read_text(), "old")
         self.assertNotIn("compose up", self.calls())
+
+    def test_puts_the_files_back_when_the_copy_fails(self):
+        self.publish()
+        (self.app / "assets").write_text("a file where the new version has a folder")
+        done = self.run_script()
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("could not be copied", done.stderr)
+        self.assertEqual((self.app / "server.py").read_text(), "old")
+        self.assertNotIn("compose build", self.calls())
 
     def test_changes_nothing_when_the_download_is_not_complete(self):
         self.publish(compose_yaml="")
